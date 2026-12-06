@@ -1,0 +1,13 @@
+# Logs and backups made while testing
+*.log
+*.bak-*
+
+# Never commit secrets
+*credentials*.txt
+*.pass
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store

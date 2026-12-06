@@ -1,0 +1,144 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: shellcheck and dry runs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck -S style odoo-install.sh
+
+      - name: dry runs
+        run: |
+          for v in 13 15 16 17 18 19; do
+            ./odoo-install.sh --version "$v" --mode dev --dry-run
+          done
+          sudo ./odoo-install.sh --version 17 --mode server --dry-run
+          sudo ./odoo-install.sh --version 17 --mode server --role db --db-allow 10.0.0.10 --dry-run
+
+      - name: refusals
+        run: |
+          # "! cmd" never fails a step in bash, so each check is explicit.
+          if ./odoo-install.sh --version 10 --mode dev --dry-run; then exit 1; fi
+          if sudo ./odoo-install.sh --version 17 --mode server --role db --db-allow 0.0.0.0/0 --dry-run; then exit 1; fi
+          if sudo ./odoo-install.sh --version 17 --mode server --role app --dry-run; then exit 1; fi
+          echo "All refusals work"
+
+  install:
+    name: Odoo ${{ matrix.odoo }} on ${{ matrix.os }}
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, odoo: 13 }
+          - { os: ubuntu-22.04, odoo: 15 }
+          - { os: ubuntu-22.04, odoo: 16 }
+          - { os: ubuntu-22.04, odoo: 17 }
+          - { os: ubuntu-24.04, odoo: 17 }
+          - { os: ubuntu-24.04, odoo: 18 }
+          - { os: ubuntu-24.04, odoo: 19 }
+    env:
+      NAME: odoo${{ matrix.odoo }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install
+        run: sudo ./odoo-install.sh --version ${{ matrix.odoo }} --mode server --yes
+
+      - name: Odoo answers through nginx
+        run: |
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+               -d '{"jsonrpc":"2.0","method":"call","params":{}}' \
+               http://127.0.0.1/web/webclient/version_info | tee /dev/stderr | grep -q server_version
+
+      - name: /xmlrpc is blocked, /jsonrpc is open
+        run: |
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/xmlrpc/2/common)" = 403
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+                  -d '{"jsonrpc":"2.0","method":"call","params":{"service":"common","method":"version","args":[]}}' \
+                  http://127.0.0.1/jsonrpc)" = 200
+
+      - name: Tools are in place
+        run: |
+          wkhtmltopdf --version
+          command -v rtlcss
+          sudo -u postgres psql -Atc "SELECT rolsuper FROM pg_roles WHERE rolname = '$NAME'" | grep -qx f
+
+      - name: Create a database
+        timeout-minutes: 20
+        run: |
+          MASTER=$(sudo awk -F': ' '/^Odoo master password:/ {print $2}' /root/odoo-$NAME-credentials.txt)
+          curl -fsS --max-time 1100 -X POST -H 'Content-Type: application/json' \
+               -d "{\"jsonrpc\":\"2.0\",\"method\":\"call\",\"params\":{\"service\":\"db\",\"method\":\"create_database\",\"args\":[\"$MASTER\",\"citest\",false,\"en_US\",\"ci-admin-pass\"]}}" \
+               http://127.0.0.1/jsonrpc | tee /tmp/create.json
+          grep -q '"result": *true' /tmp/create.json
+
+      - name: Running again is safe
+        run: |
+          sudo ./odoo-install.sh --version ${{ matrix.odoo }} --mode server --yes
+          sudo -u postgres psql -Atc "SELECT 1 FROM pg_database WHERE datname = 'citest'" | grep -qx 1
+
+      - name: Uninstall keeps data
+        run: |
+          sudo ./odoo-install.sh --uninstall --mode server --name "$NAME" --yes
+          if systemctl is-active --quiet "$NAME"; then exit 1; fi
+          sudo test -d "/opt/odoo/$NAME/data"
+          sudo -u postgres psql -Atc "SELECT 1 FROM pg_database WHERE datname = 'citest'" | grep -qx 1
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          sudo tail -n 150 /var/log/odoo-install-*.log || true
+          sudo tail -n 150 /var/log/odoo/*.log || true
+          sudo journalctl -u "$NAME" --no-pager -n 100 || true
+
+  split-roles:
+    name: separate db and app roles
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Database role
+        run: sudo ./odoo-install.sh --version 17 --mode server --role db --name dbsrv --db-user odooapp --db-allow 127.0.0.1 --yes
+
+      - name: Password file for the app role
+        run: |
+          sudo sh -c "awk -F': ' '/^Database password:/ {print \$2}' /root/odoo-dbsrv-credentials.txt > /root/db.pass"
+          sudo chmod 600 /root/db.pass
+
+      - name: App role
+        run: sudo ./odoo-install.sh --version 17 --mode server --role app --name app17 --db-user odooapp --db-host 127.0.0.1 --db-password-file /root/db.pass --yes
+
+      - name: Odoo answers and uses a password connection
+        run: |
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+               -d '{"jsonrpc":"2.0","method":"call","params":{}}' \
+               http://127.0.0.1/web/webclient/version_info | grep -q server_version
+          sudo grep -q '^db_host = 127.0.0.1' /etc/odoo/app17.conf
+          sudo -u postgres psql -Atc "SELECT count(*) FROM pg_hba_file_rules WHERE 'odooapp' = ANY(user_name) AND auth_method = 'scram-sha-256'" | grep -qvx 0
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          sudo tail -n 150 /var/log/odoo-install-*.log || true
+          sudo tail -n 150 /var/log/odoo/*.log || true
