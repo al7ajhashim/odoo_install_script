@@ -224,7 +224,7 @@ python_for_major() {
   case "$1" in
     11|12) echo "3.7" ;;
     13|14|15) echo "3.8" ;;
-    16) echo "3.10" ;;
+    16) echo "3.9" ;;  # with 3.10 Odoo pins gevent 21.8.0, which no longer builds
     17) echo "3.11" ;;
     18|19) echo "3.12" ;;
     *) echo "" ;;
@@ -841,6 +841,9 @@ resolve_python() {
   if [[ -n "$range" ]]; then read -r min max <<<"$range"; fi
   if [[ -n "$PY_VERSION" ]]; then
     info "Python $PY_VERSION (forced with --python)"
+    if (( MAJOR == 16 )) && [[ "$PY_VERSION" == "3.10" ]]; then
+      warn "Odoo 16 on Python 3.10 pins gevent 21.8.0, which has no ready wheel and no longer builds; the install will likely fail. Leave --python out to use 3.9."
+    fi
   elif [[ -n "$PY_FROM_TABLE" ]]; then
     PY_VERSION="$PY_FROM_TABLE"
     if [[ -n "${min:-}" ]] && ! { ver_le "$min" "$PY_VERSION" && ver_le "$PY_VERSION" "$max"; }; then
@@ -896,7 +899,7 @@ setup_python() {
     # Old requirements (e.g. feedparser 5) do not build with setuptools >= 58.
     constraint="$(mktemp)"
     echo "setuptools<58" >"$constraint"
-    export PIP_CONSTRAINT="$constraint"
+    export PIP_CONSTRAINT="$constraint" PIP_BUILD_CONSTRAINT="$constraint"
     "$VENV/bin/python" -m pip install -q "setuptools<58" wheel
   else
     "$VENV/bin/python" -m pip install -q --upgrade wheel
@@ -914,7 +917,7 @@ setup_python() {
   "$VENV/bin/python" -m pip install -q -r "$reqs"
   [[ -n "$reqs_tmp" ]] && rm -f "$reqs_tmp"
   "$VENV/bin/python" -m pip install -q passlib
-  [[ -n "$constraint" ]] && { rm -f "$constraint"; unset PIP_CONSTRAINT; }
+  [[ -n "$constraint" ]] && { rm -f "$constraint"; unset PIP_CONSTRAINT PIP_BUILD_CONSTRAINT; }
   ok "Python requirements installed"
 }
 

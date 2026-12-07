@@ -20,3 +20,7 @@ uses [Semantic Versioning](https://semver.org/).
 - Host firewall support (ufw, or iptables rules file with a final REJECT).
 - `--dry-run`, `--uninstall`, `--purge`.
 - Automatic tests on GitHub Actions.
+
+### Fixed
+- Odoo 16 now uses Python 3.9: with 3.10 it pins gevent 21.8.0, which no longer builds.
+- Build constraints for Odoo <= 14 also apply to build dependencies with recent pip.

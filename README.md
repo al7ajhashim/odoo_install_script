@@ -187,7 +187,7 @@ open there.
 |---|---|---|---|
 | 11, 12 | 3.7 | 14 | `/longpolling` |
 | 13, 14, 15 | 3.8 | 14 | `/longpolling` |
-| 16 | 3.10 | 15 | `/websocket` |
+| 16 | 3.9 | 15 | `/websocket` |
 | 17 | 3.11 | 16 | `/websocket` |
 | 18, 19 | 3.12 | 16 | `/websocket` |
 | newer | read from `odoo/release.py` | 16 | `/websocket` |
