@@ -901,6 +901,9 @@ setup_python() {
     echo "setuptools<58" >"$constraint"
     export PIP_CONSTRAINT="$constraint" PIP_BUILD_CONSTRAINT="$constraint"
     "$VENV/bin/python" -m pip install -q "setuptools<58" wheel
+  elif (( MAJOR <= 16 )); then
+    # Odoo <= 16 imports pkg_resources, removed from setuptools 81.
+    "$VENV/bin/python" -m pip install -q "setuptools<81" wheel
   else
     "$VENV/bin/python" -m pip install -q --upgrade wheel
   fi
@@ -1290,6 +1293,9 @@ verify() {
   else
     if [[ "$MODE" == "server" ]]; then
       echo "---- last lines of $LOGFILE ----"; tail -n 30 "$LOGFILE" || true
+      # Errors before Odoo opens its log file (e.g. a failed import) only reach the journal.
+      echo "---- last lines of journalctl -u $SERVICE ----"
+      journalctl -u "$SERVICE" --no-pager -n 30 || true
     else
       echo "---- last lines of $BASE/verify-run.log ----"; tail -n 30 "$BASE/verify-run.log" || true
     fi

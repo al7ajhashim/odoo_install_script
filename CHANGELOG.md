@@ -24,3 +24,5 @@ uses [Semantic Versioning](https://semver.org/).
 ### Fixed
 - Odoo 16 now uses Python 3.9: with 3.10 it pins gevent 21.8.0, which no longer builds.
 - Build constraints for Odoo <= 14 also apply to build dependencies with recent pip.
+- Odoo 15 and 16 get setuptools < 81, which still has pkg_resources.
+- When Odoo does not answer, the service journal is shown as well as the Odoo log.
