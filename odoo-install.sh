@@ -3,7 +3,7 @@
 # =============================================================================
 # odoo-install.sh — install any Odoo version (11+) on Ubuntu 20.04 / 22.04 / 24.04
 #
-#   Modes : dev    (your own machine: everything under ~/odoo/<name>, run by hand)
+#   Modes : dev    (your own machine: everything under the folder you choose, run by hand)
 #           server (system user, systemd service, log rotation, optional nginx/SSL)
 #   Roles : all    (Odoo + PostgreSQL on this machine)            [default]
 #           app    (Odoo only, PostgreSQL on another server)
@@ -27,7 +27,9 @@ ODOO_VERSION=""; MODE=""; ROLE="all"; NAME=""
 HTTP_PORT=""; GEVENT_PORT=""
 DOMAIN=""; SSL=0; EMAIL=""
 DB_HOST=""; DB_PORT="5432"; DB_USER=""; DB_ALLOW=""; DB_PASSWORD_FILE=""
-PG_VERSION=""; PY_VERSION=""
+PG_VERSION=""; PY_VERSION=""; PG_PORT=""; PG_EXISTING=0
+MOVE_FROM_VERSION=""; MOVE_FROM_PORT=""
+BASE_DIR=""; VENV_DIR=""; CONF_FILE=""; MARKER=""
 DATA_DIR=""; ADDONS=""; ENTERPRISE=""
 ODOO_REPO="$OFFICIAL_REPO"; ODOO_BRANCH=""; ODOO_SRC=""
 WORKERS=""; LIST_DB=""; DBFILTER=""; HTTP_INTERFACE="127.0.0.1"
@@ -64,13 +66,21 @@ trap 'on_error $? $LINENO' ERR
 usage() {
   cat <<'EOF'
 Usage:
-  odoo-install.sh --version <N> --mode dev|server [options]
+  odoo-install.sh --version <N> --mode server [options]
+  odoo-install.sh --version <N> --mode dev --base-dir <folder> [options]
   odoo-install.sh --add-domain --name <name> --domain <domain> [--ssl] [--email <addr>]
-  odoo-install.sh --uninstall --mode dev|server --name <name> [--purge]
+  odoo-install.sh --uninstall --mode server --name <name> [--purge]
+  odoo-install.sh --uninstall --mode dev --name <name> --base-dir <folder> [--purge]
 
 Required:
   --version N              Odoo version (11 and newer), e.g. 17 or 17.0
   --mode dev|server        dev = your machine, server = production-style service
+
+Dev mode paths:
+  --base-dir PATH          required in dev mode: folder of this instance (code, attachments,
+                           config, run script); must be new, empty, or made by this script
+  --venv-dir PATH          Python virtualenv folder (default: <base-dir>/venv)
+  --conf-file PATH         Odoo config file (default: <base-dir>/odoo.conf)
 
 Layout:
   --role all|app|db        all = Odoo + PostgreSQL here (default)
@@ -89,10 +99,15 @@ Source:
   --python X.Y             force a Python version
 
 Database:
-  --pg-version N           PostgreSQL major version (default depends on Odoo version)
+  --pg-version N           PostgreSQL major version (default: a running server that suits this
+                           Odoo version, otherwise the suitable version is installed next to it).
+                           For an installed instance, another version prepares a move: the new
+                           version is installed and the steps to copy the databases are printed.
+  --pg-existing            use a running PostgreSQL even if its version is outside the suitable
+                           range (with a warning), instead of installing another one
   --db-host HOST           PostgreSQL server address (role app)
-  --db-port PORT           PostgreSQL port (default 5432)
-  --db-user USER           PostgreSQL user (default: instance name; dev: your user)
+  --db-port PORT           PostgreSQL port on the remote server (role app, default 5432)
+  --db-user USER           PostgreSQL user (default: instance name)
   --db-password-file FILE  file holding the PostgreSQL password (role app)
   --db-allow IP1,IP2       Odoo servers allowed to connect (role db), IP or IP/mask
 
@@ -134,6 +149,9 @@ while [[ $# -gt 0 ]]; do
     --name)             need_arg "$@"; NAME="$2"; shift 2 ;;
     --http-port)        need_arg "$@"; HTTP_PORT="$2"; shift 2 ;;
     --data-dir)         need_arg "$@"; DATA_DIR="$2"; shift 2 ;;
+    --base-dir)         need_arg "$@"; BASE_DIR="$2"; shift 2 ;;
+    --venv-dir)         need_arg "$@"; VENV_DIR="$2"; shift 2 ;;
+    --conf-file)        need_arg "$@"; CONF_FILE="$2"; shift 2 ;;
     --addons)           need_arg "$@"; ADDONS="$2"; shift 2 ;;
     --enterprise)       need_arg "$@"; ENTERPRISE="$2"; shift 2 ;;
     --odoo-repo)        need_arg "$@"; ODOO_REPO="$2"; shift 2 ;;
@@ -141,6 +159,7 @@ while [[ $# -gt 0 ]]; do
     --odoo-src)         need_arg "$@"; ODOO_SRC="$2"; shift 2 ;;
     --python)           need_arg "$@"; PY_VERSION="$2"; shift 2 ;;
     --pg-version)       need_arg "$@"; PG_VERSION="$2"; shift 2 ;;
+    --pg-existing)      PG_EXISTING=1; shift ;;
     --db-host)          need_arg "$@"; DB_HOST="$2"; shift 2 ;;
     --db-port)          need_arg "$@"; DB_PORT="$2"; shift 2 ;;
     --db-user)          need_arg "$@"; DB_USER="$2"; shift 2 ;;
@@ -175,8 +194,16 @@ as_postgres() {  # run a command as the postgres OS user
   if [[ $EUID -eq 0 ]]; then runuser -u postgres -- "$@"; else sudo -u postgres "$@"; fi
 }
 
-pg_sql() {  # pg_sql "SQL" [db]  -> unaligned, tuples only
-  as_postgres psql -X -v ON_ERROR_STOP=1 -qAt -d "${2:-postgres}" -c "$1"
+pg_sql() {  # pg_sql "SQL" [db]  -> unaligned, tuples only, on the cluster at $PG_PORT
+  local args=(-X -v ON_ERROR_STOP=1 -qAt -d "${2:-postgres}" -c "$1")
+  [[ -n "$PG_PORT" ]] && args=(-p "$PG_PORT" "${args[@]}")
+  as_postgres psql "${args[@]}"
+}
+
+# Local PostgreSQL clusters, one per line: "version name port status"
+pg_clusters() {
+  command -v pg_lsclusters >/dev/null || return 0
+  pg_lsclusters -h 2>/dev/null | awk '{print $1, $2, $3, $4}'
 }
 
 APT_UPDATED=0
@@ -231,10 +258,160 @@ python_for_major() {
   esac
 }
 
+# Recommended PostgreSQL per Odoo version; also the newest one used for it.
 pg_for_major() {
   if   (( $1 <= 15 )); then echo "14"
   elif (( $1 == 16 )); then echo "15"
   else echo "16"; fi
+}
+
+# Oldest PostgreSQL per Odoo version (MIN_PG_VERSION in odoo/release.py from Odoo 19,
+# Odoo's documentation before that). Unknown newer versions assume 16.
+pg_min_for_major() {
+  if   (( $1 <= 15 )); then echo "10"
+  elif (( $1 <= 18 )); then echo "12"
+  elif (( $1 == 19 )); then echo "13"
+  else echo "16"; fi
+}
+
+# Port of the cluster an installed instance already uses (from its config or credentials).
+installed_pg_port() {
+  local p=""
+  if [[ "$ROLE" != "db" && -f "$CONF" ]]; then
+    p="$(read_conf_value db_port)"
+    [[ "$p" == "False" ]] && p="5432"   # configs written before db_port was set
+  elif [[ -r "$CRED_FILE" ]]; then
+    p="$(awk -F': ' '/^Database port:/ {print $2; exit}' "$CRED_FILE")"
+  fi
+  [[ "$p" =~ ^[0-9]+$ ]] && echo "$p"
+  return 0
+}
+
+# Pick the PostgreSQL cluster for roles all and db (read only: also used by --dry-run).
+# Sets PG_VERSION, PG_CLUSTER, PG_PORT, PG_ACTION (use | start | install), PG_NOTE, and
+# MOVE_FROM_VERSION/MOVE_FROM_PORT when an installed instance asks for another version.
+choose_pg_cluster() {
+  PG_MIN="$(pg_min_for_major "$MAJOR")"
+  PG_REC="$(pg_for_major "$MAJOR")"
+  (( PG_REC >= PG_MIN )) || PG_REC="$PG_MIN"
+  local ver name port status target="" others="" cur_port cur_line=""
+  PG_CLUSTER="main"; PG_PORT=""; PG_ACTION=""; MOVE_FROM_VERSION=""; MOVE_FROM_PORT=""
+
+  # An installed instance stays on its cluster, unless --pg-version asks for another version.
+  cur_port="$(installed_pg_port)"
+  [[ -n "$cur_port" ]] && cur_line="$(pg_clusters | awk -v p="$cur_port" '$3==p {print; exit}')"
+  if [[ -n "$cur_line" ]]; then
+    read -r ver name port status <<<"$cur_line"
+    if [[ -z "$PG_VERSION" || "$PG_VERSION" == "$ver" ]]; then
+      PG_VERSION="$ver"; PG_CLUSTER="$name"; PG_PORT="$port"
+      if [[ "$status" == online* ]]; then PG_ACTION="use"; PG_NOTE="already used by this instance"
+      else PG_ACTION="start"; PG_NOTE="already used by this instance; stopped, it will be started"; fi
+      return 0
+    fi
+    MOVE_FROM_VERSION="$ver"; MOVE_FROM_PORT="$port"
+  fi
+
+  if [[ -n "$PG_VERSION" ]]; then
+    target="$PG_VERSION"
+    if (( PG_VERSION < PG_MIN || PG_VERSION > PG_REC )); then
+      warn "PostgreSQL $PG_VERSION is outside the range used for Odoo $MAJOR ($PG_MIN-$PG_REC)."
+    fi
+  else
+    # The newest running cluster that suits this Odoo version
+    local best=""
+    while read -r ver name port status; do
+      [[ -n "$ver" && "$status" == online* ]] || continue
+      (( ver >= PG_MIN && ver <= PG_REC )) || continue
+      if [[ -z "$best" ]] || (( ver > best )); then best="$ver"; PG_CLUSTER="$name"; PG_PORT="$port"; fi
+    done < <(pg_clusters)
+    if [[ -n "$best" ]]; then
+      PG_VERSION="$best"; PG_ACTION="use"
+      PG_NOTE="existing, suits Odoo $MAJOR ($PG_MIN-$PG_REC)"
+      return 0
+    fi
+    # --pg-existing: any running cluster, the closest to the range, rather than installing one
+    if [[ $PG_EXISTING -eq 1 ]]; then
+      local dist bestdist=""
+      while read -r ver name port status; do
+        [[ -n "$ver" && "$status" == online* ]] || continue
+        if (( ver < PG_MIN )); then dist=$((PG_MIN - ver)); else dist=$((ver - PG_REC)); fi
+        if [[ -z "$bestdist" ]] || (( dist < bestdist || (dist == bestdist && ver > best) )); then
+          bestdist="$dist"; best="$ver"; PG_CLUSTER="$name"; PG_PORT="$port"
+        fi
+      done < <(pg_clusters)
+      if [[ -n "$best" ]]; then
+        PG_VERSION="$best"; PG_ACTION="use"
+        PG_NOTE="existing, used because of --pg-existing"
+        warn "PostgreSQL $best is outside the range for Odoo $MAJOR ($PG_MIN-$PG_REC); it is used because of --pg-existing. Some operations may fail."
+        return 0
+      fi
+      info "--pg-existing: no PostgreSQL is running, so the suitable version is installed."
+    fi
+    target="$PG_REC"
+  fi
+
+  # A cluster of the target version, running or stopped
+  while read -r ver name port status; do
+    [[ "$ver" == "$target" ]] || continue
+    PG_VERSION="$ver"; PG_CLUSTER="$name"; PG_PORT="$port"
+    if [[ "$status" == online* ]]; then PG_ACTION="use"; PG_NOTE="existing"
+    else PG_ACTION="start"; PG_NOTE="existing but stopped; it will be started"; fi
+    return 0
+  done < <(pg_clusters)
+
+  # Install it next to any other cluster, on the first free port
+  PG_VERSION="$target"; PG_ACTION="install"
+  local used; used=" $(pg_clusters | awk '{print $3}' | tr '\n' ' ') "
+  port=5432
+  while [[ "$used" == *" $port "* ]] || port_in_use "$port"; do port=$((port + 1)); done
+  PG_PORT="$port"
+  others="$(pg_clusters | awk '{printf "%s%s on %s", (NR>1?", ":""), $1, $3}')"
+  if [[ -n "$others" ]]; then
+    PG_NOTE="will be installed next to the existing PostgreSQL ($others), which is left untouched"
+  else
+    PG_NOTE="will be installed"
+  fi
+}
+
+# After a change of PostgreSQL version: continue only when every database of the instance
+# is already on the new cluster; otherwise print the steps to copy them, and stop.
+check_pg_move() {
+  [[ -n "$MOVE_FROM_PORT" ]] || return 0
+  step "Checking the databases to move from PostgreSQL $MOVE_FROM_VERSION"
+  local q="SELECT datname FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = '$DB_USER' ORDER BY 1"
+  local old_dbs new_dbs missing=() db new_port="$PG_PORT"
+  old_dbs="$(PG_PORT="$MOVE_FROM_PORT" pg_sql "$q" 2>/dev/null || true)"
+  new_dbs=" $(pg_sql "$q" | tr '\n' ' ') "
+  for db in $old_dbs; do [[ "$new_dbs" == *" $db "* ]] || missing+=("$db"); done
+  if [[ ${#missing[@]} -eq 0 ]]; then
+    ok "All databases of $NAME are on PostgreSQL $PG_VERSION (port $new_port)"
+    [[ -n "$old_dbs" ]] && warn "The old copies stay on PostgreSQL $MOVE_FROM_VERSION (port $MOVE_FROM_PORT); delete them when you are sure: sudo -u postgres dropdb -p $MOVE_FROM_PORT <database>"
+    MOVE_FROM_PORT=""
+    # Record the new port in the credentials file (role db and dev mode keep it there)
+    [[ "$ROLE" == "db" || "$MODE" == "dev" ]] && load_or_create_credentials
+    return 0
+  fi
+
+  local stop_cmd="stop Odoo ($BASE/run.sh)"
+  [[ "$MODE" == "server" ]] && stop_cmd="sudo systemctl stop $SERVICE"
+  printf '\n%sPostgreSQL %s is ready on port %s. Odoo still uses PostgreSQL %s (port %s).%s\n' \
+    "$C_BLD" "$PG_VERSION" "$new_port" "$MOVE_FROM_VERSION" "$MOVE_FROM_PORT" "$C_RST"
+  echo "Nothing else was changed. To move the databases, do these steps yourself:"
+  echo
+  echo " 1) Stop Odoo:"
+  echo "      $stop_cmd"
+  echo " 2) Copy each database (the old one is kept):"
+  for db in "${missing[@]}"; do
+    echo "      sudo -u postgres pg_dump -p $MOVE_FROM_PORT -Fc -f /var/lib/postgresql/$db.dump $db"
+    echo "      sudo -u postgres createdb -p $new_port -O $DB_USER $db"
+    echo "      sudo -u postgres pg_restore -p $new_port -d $db --no-owner --role=$DB_USER /var/lib/postgresql/$db.dump"
+  done
+  echo " 3) Run the same command again: Odoo is switched to PostgreSQL $PG_VERSION and started."
+  echo " 4) When everything works, delete the dump files and, if you wish, the old databases:"
+  echo "      sudo rm /var/lib/postgresql/<database>.dump"
+  echo "      sudo -u postgres dropdb -p $MOVE_FROM_PORT <database>"
+  echo
+  exit 0
 }
 
 # Read MIN/MAX_PY_VERSION from odoo/release.py, echo "MIN MAX" (e.g. "3.10 3.12") or nothing.
@@ -305,15 +482,14 @@ validate_and_derive() {
   [[ "$NAME" =~ ^[a-z][a-z0-9_]{1,30}$ ]] || die "--name must be lowercase letters, digits or _ (2-31 chars), starting with a letter."
   NAME_ID="${NAME//[^a-z0-9_]/_}"
 
-  # DB user
-  if [[ -z "$DB_USER" ]]; then
-    if [[ "$MODE" == "dev" ]]; then DB_USER="$(id -un)"; else DB_USER="$NAME"; fi
-  fi
+  # DB user: one per instance, so each instance sees only its own databases
+  [[ -n "$DB_USER" ]] || DB_USER="$NAME"
   [[ "$DB_USER" != *'"'* && "$DB_USER" != *"'"* ]] || die "--db-user contains invalid characters."
   [[ "$DB_USER" != "postgres" ]] || die "Odoo must not use the postgres superuser."
 
   # Paths
   if [[ "$MODE" == "server" ]]; then
+    [[ -z "$BASE_DIR$VENV_DIR$CONF_FILE" ]] || die "--base-dir, --venv-dir and --conf-file are for dev mode only."
     BASE="/opt/odoo/$NAME"
     CONF="/etc/odoo/$NAME.conf"
     LOGFILE="/var/log/odoo/$NAME.log"
@@ -325,15 +501,31 @@ validate_and_derive() {
     PY_INSTALL_DIR="/opt/odoo/.python"
     UV_BIN_DIR="/usr/local/bin"
   else
-    BASE="$HOME/odoo/$NAME"
-    CONF="$BASE/odoo.conf"
+    [[ -n "$BASE_DIR" ]] || die "Dev mode needs --base-dir: the folder of this instance (code, attachments, config, run script), e.g. --base-dir ~/odoo/$NAME"
+    BASE="$(realpath -m "$BASE_DIR")"
+    MARKER="$BASE/.odoo-install"
+    [[ "$BASE" != "/" && "$BASE" != "$(realpath -m "$HOME")" ]] \
+      || die "--base-dir cannot be / or your home folder; give the instance a folder of its own."
+    VENV=""; CONF=""
+    if [[ -f "$MARKER" ]]; then
+      local owner
+      owner="$(marker_value name)"
+      [[ "$owner" == "$NAME" ]] || die "$BASE belongs to instance '$owner'. Use --name $owner or another --base-dir."
+      VENV="$(marker_value venv)"; CONF="$(marker_value conf)"
+    elif [[ $UNINSTALL -eq 1 ]]; then
+      die "$BASE is not an instance installed by this script (no .odoo-install file in it)."
+    fi
+    [[ -n "$VENV_DIR" ]] && VENV="$(realpath -m "$VENV_DIR")"
+    [[ -n "$CONF_FILE" ]] && CONF="$(realpath -m "$CONF_FILE")"
+    [[ -n "$VENV" ]] || VENV="$BASE/venv"
+    [[ -n "$CONF" ]] || CONF="$BASE/odoo.conf"
     LOGFILE=""
     CRED_FILE="$BASE/credentials.txt"
     SERVICE=""
     PY_INSTALL_DIR=""
     UV_BIN_DIR="$HOME/.local/bin"
   fi
-  VENV="$BASE/venv"
+  [[ "$MODE" == "server" ]] && VENV="$BASE/venv"
   if [[ -n "$ODOO_SRC" ]]; then
     SRC="$(realpath -m "$ODOO_SRC")"
     SRC_EXTERNAL=1
@@ -349,6 +541,7 @@ validate_and_derive() {
     return 0
   fi
   [[ $UNINSTALL -eq 1 ]] && return 0
+  [[ "$MODE" == "dev" ]] && check_dev_paths
 
   # Role specific checks
   if [[ "$ROLE" == "app" ]]; then
@@ -382,6 +575,8 @@ validate_and_derive() {
   [[ -z "$WORKERS" || "$WORKERS" =~ ^[0-9]+$ ]] || die "--workers must be a number."
   [[ -z "$PY_VERSION" || "$PY_VERSION" =~ ^3\.[0-9]+$ ]] || die "--python must look like 3.11"
   [[ -z "$PG_VERSION" || "$PG_VERSION" =~ ^[0-9]+$ ]] || die "--pg-version must be a number."
+  [[ $PG_EXISTING -eq 0 || -z "$PG_VERSION" ]] || die "Use either --pg-existing or --pg-version, not both."
+  [[ $PG_EXISTING -eq 0 || "$ROLE" != "app" ]] || warn "--pg-existing is ignored for role app (PostgreSQL is on another server)."
 
   # Security choices
   if [[ "$HTTP_INTERFACE" != "127.0.0.1" && "$HTTP_INTERFACE" != "localhost" ]]; then
@@ -392,7 +587,8 @@ validate_and_derive() {
   [[ -n "$LIST_DB" ]] || LIST_DB="True"
 
   # Versions
-  [[ -n "$PG_VERSION" ]] || PG_VERSION="$(pg_for_major "$MAJOR")"
+  # Role app needs only a client; roles all and db pick a cluster in choose_pg_cluster.
+  [[ "$ROLE" != "app" || -n "$PG_VERSION" ]] || PG_VERSION="$(pg_for_major "$MAJOR")"
   PY_FROM_TABLE="$(python_for_major "$MAJOR")"
   if (( MAJOR <= 12 )); then
     warn "Odoo $MAJOR is not tested with this script."
@@ -421,6 +617,43 @@ validate_and_derive() {
   fi
   if [[ $SRC_EXTERNAL -eq 1 ]]; then
     [[ -f "$SRC/odoo-bin" ]] || die "No odoo-bin found in $SRC"
+  fi
+}
+
+marker_value() {  # marker_value KEY -> value from $MARKER (dev instance folder)
+  [[ -f "$MARKER" ]] || return 0
+  awk -F'=' -v k="$1" '$1==k {sub(/^[^=]*=/, ""); print; exit}' "$MARKER"
+}
+
+write_marker() {
+  printf 'name=%s\nvenv=%s\nconf=%s\n' "$NAME" "$VENV" "$CONF" >"$MARKER"
+}
+
+# A path can be created only if its nearest existing parent is a folder.
+check_creatable() {  # check_creatable PATH OPTION
+  local p="$1"
+  while [[ ! -e "$p" && "$p" != "/" ]]; do p="$(dirname "$p")"; done
+  [[ -d "$p" ]] || die "$2: $p is a file, not a folder, so $1 cannot be created."
+}
+
+# Dev mode writes and deletes only in folders it made itself: checked before anything changes.
+check_dev_paths() {
+  check_creatable "$BASE" "--base-dir"
+  if [[ -d "$BASE" && ! -f "$MARKER" && -n "$(ls -A "$BASE" 2>/dev/null)" ]]; then
+    die "--base-dir $BASE is not empty and was not made by this script. Choose a new or empty folder."
+  fi
+
+  check_creatable "$VENV" "--venv-dir"
+  [[ "$VENV" != "/" && "$VENV" != "$(realpath -m "$HOME")" ]] || die "--venv-dir cannot be / or your home folder."
+  if [[ -d "$VENV" && ! -f "$VENV/pyvenv.cfg" && -n "$(ls -A "$VENV" 2>/dev/null)" ]]; then
+    die "--venv-dir $VENV is not empty and is not a Python virtualenv. Choose a new or empty folder, e.g. $VENV/$NAME"
+  fi
+
+  check_creatable "$(dirname "$CONF")" "--conf-file"
+  if [[ -e "$CONF" ]]; then
+    [[ -f "$CONF" ]] || die "--conf-file $CONF exists and is not a file."
+    head -n1 "$CONF" | grep -q '^; Generated by odoo-install.sh' \
+      || die "--conf-file $CONF exists and was not written by this script; it is not overwritten. Choose another path."
   fi
 }
 
@@ -504,6 +737,7 @@ print_plan() {
   printf '  %-22s %s\n' "System" "Ubuntu $VERSION_ID ($ARCH)"
   printf '  %-22s %s\n' "Mode / role" "$MODE / $ROLE"
   printf '  %-22s %s\n' "Instance name" "$NAME"
+  [[ "$MODE" == "dev" ]] && printf '  %-22s %s\n' "Instance folder" "$BASE"
   if [[ "$ROLE" != "db" ]]; then
     printf '  %-22s %s\n' "Odoo version" "$MAJOR (branch $ODOO_BRANCH)"
     if [[ $SRC_EXTERNAL -eq 1 ]]; then
@@ -525,9 +759,12 @@ print_plan() {
   if [[ "$ROLE" == "app" ]]; then
     printf '  %-22s %s\n' "PostgreSQL" "remote $DB_HOST:$DB_PORT as $DB_USER (client $PG_VERSION here)"
   else
-    printf '  %-22s %s\n' "PostgreSQL" "local, version $PG_VERSION (an existing server on port 5432 is reused)"
+    printf '  %-22s %s\n' "PostgreSQL" "$PG_VERSION on port $PG_PORT ($PG_NOTE)"
+    if [[ -n "$MOVE_FROM_PORT" ]]; then
+      printf '  %-22s %s\n' "Change of version" "from PostgreSQL $MOVE_FROM_VERSION (port $MOVE_FROM_PORT): the databases are moved by you, with the steps printed"
+    fi
     if [[ "$MODE" == "dev" ]]; then
-      printf '  %-22s %s\n' "DB user" "$DB_USER (created if missing; an existing one is left as is)"
+      printf '  %-22s %s\n' "DB user" "$DB_USER (not superuser; password login on 127.0.0.1, saved in $CRED_FILE)"
     else
       printf '  %-22s %s\n' "DB user" "$DB_USER (not superuser, can create databases)"
     fi
@@ -630,11 +867,6 @@ ensure_pgdg_if_needed() {  # $1 = package name that must be installable
   apt-cache show "$1" >/dev/null 2>&1 || die "Package $1 is not available for Ubuntu $OS_CODENAME."
 }
 
-existing_cluster_on_5432() {  # echo "version" of an online cluster on port 5432, if any
-  command -v pg_lsclusters >/dev/null || return 0
-  pg_lsclusters -h 2>/dev/null | awk '$3=="5432" && $4 ~ /online/ {print $1; exit}'
-}
-
 setup_postgres() {
   if [[ "$ROLE" == "app" ]]; then
     step "Installing PostgreSQL client $PG_VERSION"
@@ -645,23 +877,36 @@ setup_postgres() {
   fi
 
   step "Installing PostgreSQL server"
-  local existing
-  existing="$(existing_cluster_on_5432 || true)"
-  if [[ -n "$existing" ]]; then
-    PG_VERSION="$existing"
-    info "PostgreSQL $existing is already running on port 5432; reusing it."
-  else
-    ensure_pgdg_if_needed "postgresql-$PG_VERSION"
-    apt_install "postgresql-$PG_VERSION" "postgresql-client-$PG_VERSION"
-    as_root systemctl enable --now postgresql >/dev/null 2>&1 || true
-    existing="$(existing_cluster_on_5432 || true)"
-    [[ -n "$existing" ]] || die "PostgreSQL did not start on port 5432 (check: pg_lsclusters)."
-    PG_VERSION="$existing"
-  fi
+  # Other clusters are never stopped, started or changed.
+  case "$PG_ACTION" in
+    use)
+      info "Using PostgreSQL $PG_VERSION on port $PG_PORT ($PG_NOTE)."
+      ;;
+    start)
+      info "Starting the stopped PostgreSQL $PG_VERSION cluster ($PG_CLUSTER, port $PG_PORT)."
+      as_root pg_ctlcluster "$PG_VERSION" "$PG_CLUSTER" start
+      ;;
+    install)
+      ensure_pgdg_if_needed "postgresql-$PG_VERSION"
+      apt_install "postgresql-$PG_VERSION" "postgresql-client-$PG_VERSION"
+      as_root systemctl enable postgresql >/dev/null 2>&1 || true
+      # Ubuntu creates the "main" cluster on the first free port; create it if it did not.
+      if ! pg_clusters | awk -v v="$PG_VERSION" '$1==v {f=1} END {exit !f}'; then
+        as_root pg_createcluster "$PG_VERSION" main >/dev/null
+      fi
+      local line
+      line="$(pg_clusters | awk -v v="$PG_VERSION" '$1==v {print; exit}')"
+      PG_CLUSTER="$(awk '{print $2}' <<<"$line")"
+      PG_PORT="$(awk '{print $3}' <<<"$line")"
+      [[ "$(awk '{print $4}' <<<"$line")" == online* ]] || as_root pg_ctlcluster "$PG_VERSION" "$PG_CLUSTER" start
+      ;;
+    *) die "Internal error: no PostgreSQL cluster chosen." ;;
+  esac
+  as_postgres pg_isready -q -p "$PG_PORT" || die "PostgreSQL $PG_VERSION is not ready on port $PG_PORT (check: pg_lsclusters)."
   PG_CONF_FILE="$(pg_sql 'SHOW config_file')"
   PG_HBA_FILE="$(pg_sql 'SHOW hba_file')"
   PG_CONF_D="$(dirname "$PG_CONF_FILE")/conf.d"
-  ok "PostgreSQL $PG_VERSION running"
+  ok "PostgreSQL $PG_VERSION running on port $PG_PORT"
 
   # Make sure new passwords are stored with scram (default only from PG 14)
   local enc; enc="$(pg_sql 'SHOW password_encryption')"
@@ -677,24 +922,26 @@ setup_postgres() {
 setup_db_role() {
   [[ "$ROLE" == "app" ]] && return 0
   step "Creating database user $DB_USER"
-  local exists super
+  local exists super comment tag="odoo-install:$NAME"
   exists="$(pg_sql "SELECT 1 FROM pg_roles WHERE rolname = '$DB_USER'")"
   if [[ -z "$exists" ]]; then
     pg_sql "CREATE ROLE \"$DB_USER\" LOGIN CREATEDB NOSUPERUSER NOCREATEROLE" >/dev/null
+    pg_sql "COMMENT ON ROLE \"$DB_USER\" IS '$tag'" >/dev/null
     ok "Created role $DB_USER (can create databases, not superuser)"
-  else
+  elif [[ "$MODE" == "server" ]]; then
     super="$(pg_sql "SELECT rolsuper FROM pg_roles WHERE rolname = '$DB_USER'")"
-    if [[ "$MODE" == "server" ]]; then
-      pg_sql "ALTER ROLE \"$DB_USER\" LOGIN CREATEDB NOSUPERUSER NOCREATEROLE" >/dev/null
-      [[ "$super" == "t" ]] && warn "Role $DB_USER was superuser; superuser rights were removed."
-      ok "Role $DB_USER exists; rights checked"
-    else
-      [[ "$super" == "t" ]] && warn "Your database user $DB_USER is superuser (left unchanged in dev mode)."
-      ok "Role $DB_USER exists"
-    fi
+    pg_sql "ALTER ROLE \"$DB_USER\" LOGIN CREATEDB NOSUPERUSER NOCREATEROLE" >/dev/null
+    [[ "$super" == "t" ]] && warn "Role $DB_USER was superuser; superuser rights were removed."
+    ok "Role $DB_USER exists; rights checked"
+  else
+    # Dev mode sets a password on the role: never take over a role made by someone else.
+    comment="$(pg_sql "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = '$DB_USER'")"
+    [[ "$comment" == "$tag" ]] \
+      || die "Database user $DB_USER already exists on PostgreSQL $PG_VERSION and was not made for this instance. Use another --name or --db-user."
+    ok "Role $DB_USER exists"
   fi
 
-  if [[ "$ROLE" == "db" ]]; then
+  if [[ "$ROLE" == "db" || "$MODE" == "dev" ]]; then
     load_or_create_credentials
     pg_sql "ALTER ROLE \"$DB_USER\" PASSWORD '$DB_PASSWORD'" >/dev/null
     ok "Password set for $DB_USER"
@@ -725,7 +972,7 @@ setup_db_network() {
       local joined; joined="$(IFS=','; echo "${want[*]}")"
       echo "listen_addresses = '$joined'" | as_root tee "$PG_CONF_D/90-odoo-install-listen.conf" >/dev/null
       info "Restarting PostgreSQL to listen on: $joined"
-      as_root systemctl restart "postgresql@${PG_VERSION}-main" 2>/dev/null || as_root systemctl restart postgresql
+      as_root pg_ctlcluster "$PG_VERSION" "$PG_CLUSTER" restart
       sleep 2
       ok "PostgreSQL listens on: $joined"
     else
@@ -750,7 +997,7 @@ setup_db_network() {
   errors="$(pg_sql 'SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL')"
   [[ "$errors" == "0" ]] || die "pg_hba.conf has errors after the change (see the .bak copy next to it)."
 
-  for a in "${DB_ALLOW_LIST[@]}"; do open_port 5432 "$a"; done
+  for a in "${DB_ALLOW_LIST[@]}"; do open_port "$PG_PORT" "$a"; done
 }
 
 # ----------------------------------------------------------------------------
@@ -758,13 +1005,15 @@ setup_db_network() {
 # ----------------------------------------------------------------------------
 load_or_create_credentials() {
   # Keeps secrets stable across re-runs.
-  local f="$CRED_FILE"
+  local f="$CRED_FILE" own_db=0
+  # The database password is made here for role db, and in dev mode (password login).
+  [[ "$ROLE" == "db" || "$MODE" == "dev" ]] && own_db=1
   if [[ -f "$f" ]]; then
     MASTER_PASSWORD="$(awk -F': ' '/^Odoo master password:/ {print $2}' "$f")"
-    [[ "$ROLE" == "db" ]] && DB_PASSWORD="$(awk -F': ' '/^Database password:/ {print $2}' "$f")"
+    [[ $own_db -eq 1 ]] && DB_PASSWORD="$(awk -F': ' '/^Database password:/ {print $2}' "$f")"
   fi
   if [[ "$ROLE" != "db" && -z "${MASTER_PASSWORD:-}" ]]; then MASTER_PASSWORD="$(random_secret 16)"; NEW_SECRETS=1; fi
-  if [[ "$ROLE" == "db" && -z "${DB_PASSWORD:-}" ]]; then DB_PASSWORD="$(random_secret 24)"; NEW_SECRETS=1; fi
+  if [[ $own_db -eq 1 && -z "${DB_PASSWORD:-}" ]]; then DB_PASSWORD="$(random_secret 24)"; NEW_SECRETS=1; fi
 
   local tmp; tmp="$(mktemp)"
   chmod 600 "$tmp"
@@ -772,7 +1021,9 @@ load_or_create_credentials() {
     echo "# Odoo instance $NAME — created by odoo-install.sh on $(date '+%F %T')"
     echo "# Move these values to your password manager, then you may delete this file."
     [[ "$ROLE" != "db" ]] && echo "Odoo master password: $MASTER_PASSWORD"
-    if [[ "$ROLE" == "db" ]]; then
+    if [[ $own_db -eq 1 ]]; then
+      # During a move between versions, the old port stays until the databases are moved.
+      echo "Database port: ${MOVE_FROM_PORT:-$PG_PORT}"
       echo "Database user: $DB_USER"
       echo "Database password: $DB_PASSWORD"
     fi
@@ -833,6 +1084,13 @@ get_source() {
   fi
   [[ -f "$SRC/odoo-bin" ]] || die "No odoo-bin in $SRC."
   [[ -f "$SRC/requirements.txt" ]] || die "No requirements.txt in $SRC."
+
+  # Odoo 19+ declares its oldest PostgreSQL; compare with the one chosen before download.
+  local min_pg
+  min_pg="$(grep -oE '^MIN_PG_VERSION *= *[0-9]+' "$SRC/odoo/release.py" 2>/dev/null | grep -oE '[0-9]+$' || true)"
+  if [[ -n "$min_pg" && "$ROLE" == "all" ]] && (( PG_VERSION < min_pg )); then
+    warn "This Odoo declares PostgreSQL $min_pg or newer, but PostgreSQL $PG_VERSION is used. Some operations may fail."
+  fi
 }
 
 resolve_python() {
@@ -888,6 +1146,10 @@ setup_python() {
   if [[ -x "$VENV/bin/python" ]] && "$VENV/bin/python" -c "import sys; sys.exit(0 if '%d.%d' % sys.version_info[:2] == '$PY_VERSION' else 1)"; then
     ok "Virtualenv exists with Python $PY_VERSION"
   else
+    # Delete only a virtualenv, never another folder given by mistake
+    if [[ -e "$VENV" && ! -f "$VENV/pyvenv.cfg" && -n "$(ls -A "$VENV" 2>/dev/null)" ]]; then
+      die "$VENV is not a Python virtualenv; it is not deleted. Choose another folder."
+    fi
     rm -rf "$VENV"
     "$UV" venv --seed --python "$PY_VERSION" "$VENV" >/dev/null
     ok "Virtualenv created: $VENV"
@@ -1012,9 +1274,15 @@ print(CryptContext(["pbkdf2_sha512"]).hash(sys.stdin.read()))')"
       echo "db_host = $DB_HOST"
       echo "db_port = $DB_PORT"
       echo "db_password = $DB_PASSWORD"
+    elif [[ "$MODE" == "dev" ]]; then
+      # Odoo runs as you, not as $DB_USER: password login on this machine's own address
+      echo "db_host = 127.0.0.1"
+      echo "db_port = $PG_PORT"
+      echo "db_password = $DB_PASSWORD"
     else
+      # The service runs as user $NAME = database user: local login without a password
       echo "db_host = False"
-      echo "db_port = False"
+      echo "db_port = $PG_PORT"
       echo "db_password = False"
     fi
     echo "db_user = $DB_USER"
@@ -1046,6 +1314,7 @@ print(CryptContext(["pbkdf2_sha512"]).hash(sys.stdin.read()))')"
   if [[ "$MODE" == "server" ]]; then
     install -m 640 -o root -g "$NAME" "$tmp" "$CONF"
   else
+    mkdir -p "$(dirname "$CONF")"
     install -m 600 "$tmp" "$CONF"
   fi
   rm -f "$tmp"
@@ -1264,7 +1533,7 @@ open_port() {  # open_port PORT [SOURCE_CIDR]
 verify() {
   step "Verifying"
   if [[ "$ROLE" == "db" ]]; then
-    as_postgres pg_isready -q || die "PostgreSQL is not ready."
+    as_postgres pg_isready -q -p "$PG_PORT" || die "PostgreSQL is not ready."
     ok "PostgreSQL is accepting connections"
     return
   fi
@@ -1273,6 +1542,11 @@ verify() {
     PGPASSWORD="$DB_PASSWORD" psql -X -qAt -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -c 'SELECT 1' >/dev/null 2>&1 \
       || die "Cannot connect to PostgreSQL at $DB_HOST:$DB_PORT as $DB_USER. Check the db server (--db-allow), password and network rules."
     ok "Connected to PostgreSQL at $DB_HOST:$DB_PORT"
+  fi
+  if [[ "$MODE" == "dev" ]]; then
+    PGPASSWORD="$DB_PASSWORD" psql -X -qAt -h 127.0.0.1 -p "$PG_PORT" -U "$DB_USER" -d postgres -c 'SELECT 1' >/dev/null 2>&1 \
+      || die "Cannot log in to PostgreSQL as $DB_USER with a password on 127.0.0.1:$PG_PORT. Its pg_hba.conf needs a line like: host all all 127.0.0.1/32 scram-sha-256"
+    ok "Database login works: $DB_USER on 127.0.0.1:$PG_PORT"
   fi
 
   local url="http://127.0.0.1:$HTTP_PORT" resp="" dev_pid=""
@@ -1342,13 +1616,14 @@ summary() {
   printf '%s==============================================================%s\n' "$C_GRN" "$C_RST"
 
   if [[ "$ROLE" == "db" ]]; then
+    echo " PostgreSQL      : $PG_VERSION on port $PG_PORT"
     echo " PostgreSQL user : $DB_USER"
     echo " Allowed servers : ${DB_ALLOW_LIST[*]}"
     echo " Credentials     : $CRED_FILE"
     echo
     echo " On each Odoo server, put the database password in a file (chmod 600) and run:"
     echo "   sudo ./odoo-install.sh --version <N> --mode server --role app --name $NAME \\"
-    echo "        --db-host <this server address> --db-password-file <file>"
+    echo "        --db-host <this server address> --db-password-file <file>$([[ "$PG_PORT" != 5432 ]] && echo " --db-port $PG_PORT")"
   else
     if [[ "$MODE" == "dev" ]]; then
       echo " Start Odoo      : $BASE/run.sh"
@@ -1369,6 +1644,15 @@ summary() {
     echo " Attachments     : $DATA_DIR"
     echo " Credentials     : $CRED_FILE"
     [[ "${NEW_SECRETS:-0}" == "1" ]] && echo " Master password : $MASTER_PASSWORD   (shown once; also in the credentials file)"
+    if [[ "$ROLE" == "all" ]]; then
+      echo " PostgreSQL      : $PG_VERSION on port $PG_PORT, user $DB_USER"
+      echo " Admin console   : sudo -u postgres psql -p $PG_PORT"
+    fi
+    if [[ "$MODE" == "dev" ]]; then
+      echo " Database login  : psql -h 127.0.0.1 -p $PG_PORT -U $DB_USER -d <database>   (password in the credentials file)"
+      echo "   To skip the password prompt, you may add this line to ~/.pgpass (chmod 600):"
+      echo "     127.0.0.1:$PG_PORT:*:$DB_USER:$DB_PASSWORD"
+    fi
     if [[ "$MODE" == "server" ]]; then
       echo
       echo " /xmlrpc         : $([[ $ALLOW_XMLRPC -eq 1 ]] && echo open || echo 'BLOCKED in nginx (use --allow-xmlrpc if an integration needs it)')"
@@ -1474,10 +1758,16 @@ add_domain() {
 # ----------------------------------------------------------------------------
 # Uninstall
 # ----------------------------------------------------------------------------
+online_pg_ports() {
+  command -v psql >/dev/null || return 0
+  pg_clusters | awk '$4 ~ /^online/ {print $3}'
+}
+
 uninstall() {
   step "Uninstalling $NAME ($MODE)"
-  local data_from_conf=""
+  local data_from_conf="" pg_port
   data_from_conf="$(read_conf_value data_dir)"
+  pg_port="$(installed_pg_port)"   # read before the config is removed
   local found=0
 
   echo "This will remove: service, config, nginx site, log rotation, virtualenv, downloaded source."
@@ -1504,21 +1794,29 @@ uninstall() {
       cp -p "$CONF" "/root/$NAME.conf.removed-$(date +%Y%m%d-%H%M%S)"
       rm -f "$CONF"; found=1; ok "Config removed (copy kept in /root)"
     fi
-    # pg_hba lines added for role db
-    if command -v psql >/dev/null && as_postgres psql -X -qAt -c 'SELECT 1' >/dev/null 2>&1; then
-      local hba; hba="$(pg_sql 'SHOW hba_file')"
-      if grep -qF "# odoo-install:$NAME" "$hba"; then
+    # pg_hba lines added for role db, on every running cluster
+    local port hba
+    for port in $(online_pg_ports); do
+      PG_PORT="$port"
+      hba="$(pg_sql 'SHOW hba_file' 2>/dev/null || true)"
+      if [[ -n "$hba" ]] && grep -qF "# odoo-install:$NAME" "$hba"; then
         cp -p "$hba" "$hba.bak-$(date +%Y%m%d-%H%M%S)"
         sed -i "\|# odoo-install:$NAME\$|d" "$hba"
         pg_sql 'SELECT pg_reload_conf()' >/dev/null
-        found=1; ok "pg_hba lines for $NAME removed (firewall rules, if any, are left in place)"
+        found=1; ok "pg_hba lines for $NAME removed on port $port (firewall rules, if any, are left in place)"
       fi
-    fi
+    done
   fi
 
-  [[ -d "$VENV" ]] && { rm -rf "$VENV"; found=1; ok "Virtualenv removed"; }
+  # Delete only what this script made: a virtualenv, its own source folder and config
+  if [[ -f "$VENV/pyvenv.cfg" ]]; then rm -rf "$VENV"; found=1; ok "Virtualenv removed: $VENV"; fi
   if [[ -d "$BASE/src" ]]; then rm -rf "$BASE/src"; found=1; ok "Downloaded source removed"; fi
-  [[ "$MODE" == "dev" && -f "$BASE/run.sh" ]] && { rm -f "$BASE/run.sh" "$CONF"; found=1; ok "Run script and config removed"; }
+  if [[ "$MODE" == "dev" ]]; then
+    rm -f "$BASE/run.sh"
+    if [[ -f "$CONF" ]] && head -n1 "$CONF" | grep -q '^; Generated by odoo-install.sh'; then
+      rm -f "$CONF"; found=1; ok "Run script and config removed"
+    fi
+  fi
 
   if [[ $PURGE -eq 1 ]]; then
     local d="${data_from_conf:-$DATA_DIR}"
@@ -1526,23 +1824,50 @@ uninstall() {
     rm -f "$CRED_FILE"
     if [[ "$MODE" == "server" ]]; then
       rm -f "$LOGFILE"*
-      if command -v psql >/dev/null && as_postgres psql -X -qAt -c 'SELECT 1' >/dev/null 2>&1; then
-        local db
+      local db port
+      for port in $(online_pg_ports); do
+        PG_PORT="$port"
+        [[ -n "$(pg_sql "SELECT 1 FROM pg_roles WHERE rolname = '$DB_USER'" 2>/dev/null || true)" ]] || continue
         for db in $(pg_sql "SELECT datname FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = '$DB_USER'"); do
-          pg_sql "DROP DATABASE \"$db\"" >/dev/null && ok "Database dropped: $db"
+          pg_sql "DROP DATABASE \"$db\"" >/dev/null && ok "Database dropped: $db (port $port)"
         done
-        pg_sql "DROP ROLE IF EXISTS \"$DB_USER\"" >/dev/null && ok "Role dropped: $DB_USER"
-      fi
+        pg_sql "DROP ROLE IF EXISTS \"$DB_USER\"" >/dev/null && ok "Role dropped: $DB_USER (port $port)"
+      done
       id "$NAME" >/dev/null 2>&1 && { userdel "$NAME" 2>/dev/null || true; ok "System user removed: $NAME"; }
     else
-      info "Dev mode: databases are NOT dropped (your user may own other databases). Drop them yourself if needed."
+      info "Dev mode: the databases and the database user $DB_USER are NOT dropped. Drop them yourself if needed."
     fi
+    [[ "$MODE" == "dev" ]] && rm -f "$BASE"/install-*.log "$MARKER"
     rmdir "$BASE" 2>/dev/null || true
   else
     info "Kept: attachments ($([[ -n "$data_from_conf" ]] && echo "$data_from_conf" || echo "$DATA_DIR")), databases, logs, credentials."
   fi
   [[ $found -eq 1 ]] || warn "Nothing of instance $NAME was found."
   ok "Uninstall finished"
+  if [[ $PURGE -eq 0 || "$MODE" == "dev" ]]; then
+    print_manual_db_removal "${pg_port:-5432}"
+  fi
+}
+
+# Commands to delete, by hand, what uninstall keeps in PostgreSQL.
+print_manual_db_removal() {  # $1 = port
+  local port=$1 ver
+  ver="$(pg_clusters | awk -v p="$port" '$3==p {print $1; exit}')"
+  echo
+  echo " The databases of $NAME were kept$([[ -n "$ver" ]] && echo " (PostgreSQL $ver, port $port)")."
+  echo " To delete them yourself, when you are sure you no longer need them:"
+  echo "   1) List them:"
+  echo "        sudo -u postgres psql -p $port -c \"SELECT datname FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = '$DB_USER'\""
+  echo "   2) Delete each one:"
+  echo "        sudo -u postgres dropdb -p $port <database>"
+  echo "   3) Delete the database user:"
+  echo "        sudo -u postgres dropuser -p $port $DB_USER"
+  if [[ -n "$ver" ]]; then
+    echo "   4) Only if no other Odoo uses PostgreSQL $ver (check with: pg_lsclusters), remove it:"
+    echo "        sudo pg_dropcluster --stop $ver $(pg_clusters | awk -v p="$port" '$3==p {print $2; exit}')"
+    echo "        sudo apt purge postgresql-$ver"
+  fi
+  echo
 }
 
 # ----------------------------------------------------------------------------
@@ -1567,6 +1892,7 @@ main() {
     choose_ports
     compute_workers
   fi
+  [[ "$ROLE" == "app" ]] || choose_pg_cluster
   print_plan
 
   if [[ $DRY_RUN -eq 1 ]]; then
@@ -1581,6 +1907,7 @@ main() {
     install -m 600 /dev/null "$INSTALL_LOG"
   else
     mkdir -p "$BASE"
+    write_marker   # first, so a re-run after a failure recognises the folder
     INSTALL_LOG="$BASE/install-$(date +%Y%m%d-%H%M%S).log"
     install -m 600 /dev/null "$INSTALL_LOG"
   fi
@@ -1591,6 +1918,7 @@ main() {
   install_base_packages
   setup_postgres
   setup_db_role
+  check_pg_move
   setup_db_network
 
   if [[ "$ROLE" != "db" ]]; then

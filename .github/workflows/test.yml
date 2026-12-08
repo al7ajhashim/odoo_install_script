@@ -25,18 +25,32 @@ jobs:
 
       - name: dry runs
         run: |
-          for v in 13 15 16 17 18 19; do
-            ./odoo-install.sh --version "$v" --mode dev --dry-run
+          for v in 13 15 16 17 18 19 20; do
+            ./odoo-install.sh --version "$v" --mode dev --base-dir "$RUNNER_TEMP/odoo$v" --dry-run
           done
+          ./odoo-install.sh --version 17 --mode dev --base-dir "$RUNNER_TEMP/b" \
+              --venv-dir "$RUNNER_TEMP/venvs/odoo-17" --conf-file "$RUNNER_TEMP/confs/odoo17.conf" --dry-run
+          ./odoo-install.sh --version 20 --mode dev --base-dir "$RUNNER_TEMP/p" --pg-existing --dry-run
           sudo ./odoo-install.sh --version 17 --mode server --dry-run
           sudo ./odoo-install.sh --version 17 --mode server --role db --db-allow 10.0.0.10 --dry-run
 
       - name: refusals
         run: |
           # "! cmd" never fails a step in bash, so each check is explicit.
-          if ./odoo-install.sh --version 10 --mode dev --dry-run; then exit 1; fi
+          T="$RUNNER_TEMP"
+          mkdir -p "$T/full" && touch "$T/full/x" "$T/afile" && echo '[options]' >"$T/foreign.conf"
+          if ./odoo-install.sh --version 10 --mode dev --base-dir "$T/o10" --dry-run; then exit 1; fi
           if sudo ./odoo-install.sh --version 17 --mode server --role db --db-allow 0.0.0.0/0 --dry-run; then exit 1; fi
           if sudo ./odoo-install.sh --version 17 --mode server --role app --dry-run; then exit 1; fi
+          # dev mode paths
+          if ./odoo-install.sh --version 17 --mode dev --dry-run; then exit 1; fi
+          if ./odoo-install.sh --version 17 --mode dev --base-dir "$HOME" --dry-run; then exit 1; fi
+          if ./odoo-install.sh --version 17 --mode dev --base-dir "$T/full" --dry-run; then exit 1; fi
+          if ./odoo-install.sh --version 17 --mode dev --base-dir "$T/afile/x" --dry-run; then exit 1; fi
+          if ./odoo-install.sh --version 17 --mode dev --base-dir "$T/n" --venv-dir "$T/full" --dry-run; then exit 1; fi
+          if ./odoo-install.sh --version 17 --mode dev --base-dir "$T/n" --conf-file "$T/foreign.conf" --dry-run; then exit 1; fi
+          if sudo ./odoo-install.sh --version 17 --mode server --base-dir "$T/n" --dry-run; then exit 1; fi
+          if ./odoo-install.sh --version 17 --mode dev --base-dir "$T/n" --pg-existing --pg-version 16 --dry-run; then exit 1; fi
           echo "All refusals work"
 
   install:
@@ -78,9 +92,12 @@ jobs:
 
       - name: Tools are in place
         run: |
+          echo "PGPORT=$(sudo awk -F' = ' '$1=="db_port" {print $2}' /etc/odoo/$NAME.conf)" >>"$GITHUB_ENV"
+          pg_lsclusters
           wkhtmltopdf --version
           command -v rtlcss
-          sudo -u postgres psql -Atc "SELECT rolsuper FROM pg_roles WHERE rolname = '$NAME'" | grep -qx f
+          sudo -u postgres psql -p "$(sudo awk -F' = ' '$1=="db_port" {print $2}' /etc/odoo/$NAME.conf)" \
+            -Atc "SELECT rolsuper FROM pg_roles WHERE rolname = '$NAME'" | grep -qx f
 
       - name: Create a database
         timeout-minutes: 20
@@ -94,14 +111,14 @@ jobs:
       - name: Running again is safe
         run: |
           sudo ./odoo-install.sh --version ${{ matrix.odoo }} --mode server --yes
-          sudo -u postgres psql -Atc "SELECT 1 FROM pg_database WHERE datname = 'citest'" | grep -qx 1
+          sudo -u postgres psql -p "$PGPORT" -Atc "SELECT 1 FROM pg_database WHERE datname = 'citest'" | grep -qx 1
 
       - name: Uninstall keeps data
         run: |
           sudo ./odoo-install.sh --uninstall --mode server --name "$NAME" --yes
           if systemctl is-active --quiet "$NAME"; then exit 1; fi
           sudo test -d "/opt/odoo/$NAME/data"
-          sudo -u postgres psql -Atc "SELECT 1 FROM pg_database WHERE datname = 'citest'" | grep -qx 1
+          sudo -u postgres psql -p "$PGPORT" -Atc "SELECT 1 FROM pg_database WHERE datname = 'citest'" | grep -qx 1
 
       - name: Logs on failure
         if: failure()
@@ -125,9 +142,10 @@ jobs:
         run: |
           sudo sh -c "awk -F': ' '/^Database password:/ {print \$2}' /root/odoo-dbsrv-credentials.txt > /root/db.pass"
           sudo chmod 600 /root/db.pass
+          echo "PGPORT=$(sudo awk -F': ' '/^Database port:/ {print $2}' /root/odoo-dbsrv-credentials.txt)" >>"$GITHUB_ENV"
 
       - name: App role
-        run: sudo ./odoo-install.sh --version 17 --mode server --role app --name app17 --db-user odooapp --db-host 127.0.0.1 --db-password-file /root/db.pass --yes
+        run: sudo ./odoo-install.sh --version 17 --mode server --role app --name app17 --db-user odooapp --db-host 127.0.0.1 --db-port "$PGPORT" --db-password-file /root/db.pass --yes
 
       - name: Odoo answers and uses a password connection
         run: |
@@ -135,10 +153,135 @@ jobs:
                -d '{"jsonrpc":"2.0","method":"call","params":{}}' \
                http://127.0.0.1/web/webclient/version_info | grep -q server_version
           sudo grep -q '^db_host = 127.0.0.1' /etc/odoo/app17.conf
-          sudo -u postgres psql -Atc "SELECT count(*) FROM pg_hba_file_rules WHERE 'odooapp' = ANY(user_name) AND auth_method = 'scram-sha-256'" | grep -qvx 0
+          sudo -u postgres psql -p "$PGPORT" -Atc "SELECT count(*) FROM pg_hba_file_rules WHERE 'odooapp' = ANY(user_name) AND auth_method = 'scram-sha-256'" | grep -qvx 0
 
       - name: Logs on failure
         if: failure()
         run: |
+          sudo tail -n 150 /var/log/odoo-install-*.log || true
+          sudo tail -n 150 /var/log/odoo/*.log || true
+
+  dev-mode:
+    name: dev mode with custom paths
+    needs: lint
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Paths
+        run: |
+          echo "BASE=$HOME/projects/odoo17" >>"$GITHUB_ENV"
+          echo "VENV=$HOME/venvs/odoo-17" >>"$GITHUB_ENV"
+          echo "CONF=$HOME/confs/odoo17.conf" >>"$GITHUB_ENV"
+
+      - name: Install (as the normal user)
+        run: ./odoo-install.sh --version 17 --mode dev --base-dir "$BASE" --venv-dir "$VENV" --conf-file "$CONF" --pg-version 14 --yes
+
+      - name: Files are where they were asked
+        run: |
+          test -x "$BASE/run.sh"
+          test -f "$VENV/pyvenv.cfg"
+          test "$(stat -c '%a' "$CONF")" = 600
+          grep -qx 'db_host = 127.0.0.1' "$CONF"
+          grep -qx 'db_user = odoo17' "$CONF"
+
+      - name: The database user is per instance and logs in with its password
+        run: |
+          PORT=$(awk -F' = ' '$1=="db_port" {print $2}' "$CONF")
+          sudo -u postgres psql -p "$PORT" -Atc "SELECT rolsuper FROM pg_roles WHERE rolname = 'odoo17'" | grep -qx f
+          PGPASSWORD=$(awk -F': ' '/^Database password:/ {print $2}' "$BASE/credentials.txt") \
+            psql -h 127.0.0.1 -p "$PORT" -U odoo17 -d postgres -Atc 'SELECT 1' | grep -qx 1
+
+      - name: Odoo starts from the run script
+        run: |
+          "$BASE/run.sh" >/tmp/run.log 2>&1 &
+          HTTP=$(awk -F' = ' '$1=="http_port" {print $2}' "$CONF")
+          for _ in $(seq 1 45); do
+            curl -s -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","method":"call","params":{}}' \
+              "http://127.0.0.1:$HTTP/web/webclient/version_info" | grep -q server_version && exit 0
+            sleep 2
+          done
+          cat /tmp/run.log; exit 1
+
+      - name: Running again is safe
+        run: |
+          pkill -f "$BASE/src/odoo-bin" || true
+          ./odoo-install.sh --version 17 --mode dev --base-dir "$BASE" --venv-dir "$VENV" --conf-file "$CONF" --yes
+
+      - name: Moving to another PostgreSQL version stops with the steps, then switches
+        run: |
+          OLD=$(awk -F' = ' '$1=="db_port" {print $2}' "$CONF")
+          PASS=$(awk -F': ' '/^Database password:/ {print $2}' "$BASE/credentials.txt")
+          PGPASSWORD="$PASS" createdb -h 127.0.0.1 -p "$OLD" -U odoo17 movetest
+          ./odoo-install.sh --version 17 --mode dev --base-dir "$BASE" --pg-version 16 --yes | tee /tmp/move.out
+          grep -q 'To move the databases' /tmp/move.out
+          test "$(awk -F' = ' '$1=="db_port" {print $2}' "$CONF")" = "$OLD"   # Odoo not switched yet
+          NEW=$(pg_lsclusters -h | awk '$1==16 {print $3}')
+          sudo -u postgres pg_dump -p "$OLD" -Fc -f /var/lib/postgresql/movetest.dump movetest
+          sudo -u postgres createdb -p "$NEW" -O odoo17 movetest
+          sudo -u postgres pg_restore -p "$NEW" -d movetest --no-owner --role=odoo17 /var/lib/postgresql/movetest.dump
+          ./odoo-install.sh --version 17 --mode dev --base-dir "$BASE" --pg-version 16 --yes
+          test "$(awk -F' = ' '$1=="db_port" {print $2}' "$CONF")" = "$NEW"
+          PGPASSWORD="$PASS" psql -h 127.0.0.1 -p "$NEW" -U odoo17 -d movetest -Atc 'SELECT 1' | grep -qx 1
+          # Without --pg-version, the instance now stays on 16
+          ./odoo-install.sh --version 17 --mode dev --base-dir "$BASE" --dry-run | grep -q "16 on port $NEW (already used by this instance)"
+
+      - name: Uninstall finds the virtualenv and config from the instance folder
+        run: |
+          ./odoo-install.sh --uninstall --mode dev --name odoo17 --base-dir "$BASE" --yes
+          test ! -e "$VENV"
+          test ! -e "$CONF"
+          test -d "$BASE/data"
+
+      - name: Logs on failure
+        if: failure()
+        run: tail -n 150 "$BASE"/install-*.log || true
+
+  two-versions:
+    name: Odoo 17 and 13 on one server
+    needs: lint
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Odoo 17
+        run: sudo ./odoo-install.sh --version 17 --mode server --yes
+
+      - name: Install Odoo 13 next to it
+        run: sudo ./odoo-install.sh --version 13 --mode server --domain odoo13.ci.test --yes
+
+      - name: Each instance uses a PostgreSQL version that suits it
+        run: |
+          pg_lsclusters
+          pgver() { pg_lsclusters -h | awk -v p="$1" '$3==p {print $1}'; }
+          port17=$(sudo awk -F' = ' '$1=="db_port" {print $2}' /etc/odoo/odoo17.conf)
+          port13=$(sudo awk -F' = ' '$1=="db_port" {print $2}' /etc/odoo/odoo13.conf)
+          echo "odoo17 -> PostgreSQL $(pgver "$port17") on $port17, odoo13 -> PostgreSQL $(pgver "$port13") on $port13"
+          test "$(pgver "$port17")" -ge 12
+          test "$(pgver "$port13")" -le 14
+
+      - name: Both answer, and each sees only its own databases
+        run: |
+          rpc() {  # rpc HOST BODY
+            curl -fsS --max-time 1100 -X POST -H 'Content-Type: application/json' -H "Host: $1" -d "$2" "http://127.0.0.1$3"
+          }
+          VI='{"jsonrpc":"2.0","method":"call","params":{}}'
+          rpc localhost "$VI" /web/webclient/version_info | grep -q '"server_version": *"17'
+          rpc odoo13.ci.test "$VI" /web/webclient/version_info | grep -q '"server_version": *"13'
+          MASTER=$(sudo awk -F': ' '/^Odoo master password:/ {print $2}' /root/odoo-odoo13-credentials.txt)
+          rpc odoo13.ci.test "{\"jsonrpc\":\"2.0\",\"method\":\"call\",\"params\":{\"service\":\"db\",\"method\":\"create_database\",\"args\":[\"$MASTER\",\"ci13\",false,\"en_US\",\"ci-admin-pass\"]}}" /jsonrpc \
+            | grep -q '"result": *true'
+          port13=$(sudo awk -F' = ' '$1=="db_port" {print $2}' /etc/odoo/odoo13.conf)
+          sudo -u postgres psql -p "$port13" -Atc "SELECT 1 FROM pg_database WHERE datname = 'ci13'" | grep -qx 1
+          LIST='{"jsonrpc":"2.0","method":"call","params":{"service":"db","method":"list","args":[]}}'
+          rpc odoo13.ci.test "$LIST" /jsonrpc | grep -q ci13
+          if rpc localhost "$LIST" /jsonrpc | grep -q ci13; then echo "odoo17 lists odoo13's database"; exit 1; fi
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          pg_lsclusters || true
           sudo tail -n 150 /var/log/odoo-install-*.log || true
           sudo tail -n 150 /var/log/odoo/*.log || true

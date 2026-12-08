@@ -16,8 +16,12 @@ development, or on a server for production — and finish with Odoo running in t
   The branch is checked before anything is installed.
 - **The right Python for each version**, installed side by side with [uv](https://github.com/astral-sh/uv).
   The system Python is never touched, so Odoo 13 and Odoo 19 can live on the same machine.
-- **Two modes**: `dev` (everything in `~/odoo/<name>`, started by hand) and `server`
+- **Two modes**: `dev` (everything in a folder you choose, started by hand) and `server`
   (dedicated system user, systemd service, nginx, log rotation, optional Let's Encrypt).
+- **The right PostgreSQL for each version**: a running PostgreSQL is reused when it suits the
+  Odoo version; otherwise the suitable one is installed next to it, on its own port.
+- **Several instances on one machine**: each has its own database user, so each instance sees
+  only its own databases.
 - **Three roles**: Odoo + PostgreSQL on one server, or Odoo and PostgreSQL on separate servers,
   including several Odoo servers sharing one database server (load balancing).
 - **Secure defaults** you can relax when you need to (see [Security](#security-defaults)).
@@ -54,13 +58,29 @@ sudo ./odoo-install.sh --version 17 --mode server --dry-run
 
 ### Development machine
 
-Run as your normal user (it uses `sudo` only for system packages):
+Run as your normal user (it uses `sudo` only for system packages and PostgreSQL).
+`--base-dir` is required: the folder of this instance. It must be new, empty, or made by this
+script before.
 
 ```bash
-./odoo-install.sh --version 17 --mode dev
+./odoo-install.sh --version 17 --mode dev --base-dir ~/odoo/odoo17
 ~/odoo/odoo17/run.sh                       # start Odoo
 ~/odoo/odoo17/run.sh -d mydb -u my_module  # any odoo-bin option works
 ```
+
+The virtualenv and the config file go inside that folder unless you choose other places:
+
+```bash
+./odoo-install.sh --version 17 --mode dev --base-dir ~/projects/odoo17 \
+     --venv-dir ~/venvs/odoo-17 --conf-file ~/projects/odoo17/odoo.conf
+```
+
+The script never writes over what it did not make: it stops if `--venv-dir` holds something
+other than a virtualenv, or if `--conf-file` is a config it did not write.
+
+Odoo runs as you, but connects to PostgreSQL as its own user (`odoo17`), with a random password
+over `127.0.0.1`. The password is in `<base-dir>/credentials.txt`, and the summary prints a
+ready `~/.pgpass` line if you want `psql` without a prompt.
 
 ### Production server
 
@@ -89,7 +109,7 @@ sudo ./odoo-install.sh --add-domain --name odoo17 --domain erp.example.com --ssl
 sudo ./odoo-install.sh --version 17 --mode server --role db --db-allow 10.0.0.10
 ```
 
-It creates the database user with a random password, stored in
+It creates the database user with a random password, stored with the database port in
 `/root/odoo-odoo17-credentials.txt`. Copy the password to a file on the Odoo server
 (`chmod 600`), then:
 
@@ -97,6 +117,9 @@ It creates the database user with a random password, stored in
 sudo ./odoo-install.sh --version 17 --mode server --role app \
      --db-host 10.0.0.20 --db-password-file /root/db.pass --domain erp.example.com
 ```
+
+If the database server uses a port other than 5432, add `--db-port` (the summary of the `db`
+role prints the full command).
 
 Use the same `--name` (or the default) on both servers.
 
@@ -126,8 +149,9 @@ already set up on the machine (for example a read-only deploy key).
 | `/jsonrpc` (external API) | open | `--block-jsonrpc` |
 | Database manager (`/web/database/manager`) | visible, to create the first database | hide it afterwards: `list_db = False` (the summary shows how) |
 | Odoo master password | random, stored hashed (pbkdf2) | — |
-| Odoo's PostgreSQL user | not superuser, cannot create roles | — |
-| Local PostgreSQL connection | Unix socket with peer authentication (no password) | — |
+| Odoo's PostgreSQL user | one per instance, not superuser, cannot create roles | `--db-user` |
+| Local PostgreSQL connection (server) | Unix socket with peer authentication (no password) | — |
+| Local PostgreSQL connection (dev) | password over 127.0.0.1, config file readable by you only | — |
 | Remote PostgreSQL connection | always password (scram-sha-256), only from listed addresses | `--db-allow` |
 | Code and virtualenv | owned by root, read-only for the service user | — |
 | systemd hardening | `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=full`, `ProtectHome` | — |
@@ -149,6 +173,9 @@ open there.
 ```text
 --version N              Odoo version (11+), e.g. 17 or 17.0          (required)
 --mode dev|server                                                       (required)
+--base-dir PATH          dev mode: folder of the instance              (required in dev)
+--venv-dir PATH          dev mode: default <base-dir>/venv
+--conf-file PATH         dev mode: default <base-dir>/odoo.conf
 --role all|app|db        default: all
 --name NAME              default: odoo<N>
 --http-port PORT         default: 8069 or the next free port
@@ -159,10 +186,11 @@ open there.
 --odoo-branch BRANCH     default: <N>.0
 --odoo-src PATH          use existing source, no download
 --python X.Y             force a Python version
---pg-version N           default: 14 (Odoo <=15), 15 (Odoo 16), 16 (Odoo 17+)
+--pg-version N           default: see "Python and PostgreSQL per Odoo version"
+--pg-existing            use a running PostgreSQL even outside the suitable range
 --db-host HOST           role app
---db-port PORT           default: 5432
---db-user USER           default: instance name (dev: your user)
+--db-port PORT           role app, default: 5432
+--db-user USER           default: instance name
 --db-password-file FILE  role app
 --db-allow IP1,IP2       role db
 --domain NAME            nginx server_name
@@ -183,16 +211,44 @@ open there.
 
 ## Python and PostgreSQL per Odoo version
 
-| Odoo | Python | PostgreSQL (default) | Live chat path |
-|---|---|---|---|
-| 11, 12 | 3.7 | 14 | `/longpolling` |
-| 13, 14, 15 | 3.8 | 14 | `/longpolling` |
-| 16 | 3.9 | 15 | `/websocket` |
-| 17 | 3.11 | 16 | `/websocket` |
-| 18, 19 | 3.12 | 16 | `/websocket` |
-| newer | read from `odoo/release.py` | 16 | `/websocket` |
+| Odoo | Python | PostgreSQL used | Installed when none fits | Live chat path |
+|---|---|---|---|---|
+| 11, 12 | 3.7 | 10 to 14 | 14 | `/longpolling` |
+| 13, 14, 15 | 3.8 | 10 to 14 | 14 | `/longpolling` |
+| 16 | 3.9 | 12 to 15 | 15 | `/websocket` |
+| 17, 18 | 3.11, 3.12 | 12 to 16 | 16 | `/websocket` |
+| 19 | 3.12 | 13 to 16 | 16 | `/websocket` |
+| 20 and newer | read from `odoo/release.py` | 16 | 16 | `/websocket` |
 
-If PostgreSQL is already running on port 5432, it is reused whatever its version.
+How PostgreSQL is chosen (roles `all` and `db`):
+
+1. A **running** PostgreSQL in the range above is reused (the newest one if there are several).
+2. Otherwise a PostgreSQL of the "installed" version is used: started if it exists but is
+   stopped, installed if it does not exist. A new one gets the first free port (5432, 5433, ...).
+3. Other PostgreSQL versions on the machine are never stopped, started or changed.
+4. `--pg-version N` forces a version (it warns if the version is outside the range).
+5. `--pg-existing` uses a running PostgreSQL even outside the range, with a warning, instead of
+   installing another one. Handy on a development machine.
+6. An installed instance always stays on the PostgreSQL in its config when you run the script
+   again.
+
+**Moving an instance to another PostgreSQL version.** Run the same command with
+`--pg-version N`. The script installs that version, creates the database user on it, and if the
+instance has databases on the old version, it stops and prints the commands to copy them
+(`pg_dump` / `pg_restore`). Nothing else changes, and Odoo keeps working on the old version.
+After copying, run the same command again: Odoo is switched to the new version. The old copies
+are kept until you delete them.
+
+The plan shows the version, the port, and whether it is reused or installed. Example: Odoo 17
+first installs PostgreSQL 16 on 5432; Odoo 13 later on the same server installs PostgreSQL 14
+on 5433, and each config file has its own `db_port`.
+
+To open the PostgreSQL console of a given version, use its port:
+
+```bash
+pg_lsclusters                     # versions and ports
+sudo -u postgres psql -p 5433     # the PostgreSQL on port 5433
+```
 
 ## Where things go (server mode)
 
@@ -208,18 +264,25 @@ If PostgreSQL is already running on port 5432, it is reused whatever its version
 | Secrets | `/root/odoo-<name>-credentials.txt` (mode 600) |
 | Install log | `/var/log/odoo-install-<name>-<date>.log` |
 
-In dev mode everything is under `~/odoo/<name>/`.
+In dev mode everything is under `--base-dir` (the virtualenv and config too, unless
+`--venv-dir` / `--conf-file` say otherwise). The paths are remembered in `<base-dir>/.odoo-install`.
 
-Several instances can live on one machine: each gets its own name, folder, port and service.
+Several instances can live on one machine: each gets its own name, folder, port, database user
+and (server) service.
 
 ## Uninstall
 
 ```bash
 sudo ./odoo-install.sh --uninstall --mode server --name odoo17           # keeps data and databases
 sudo ./odoo-install.sh --uninstall --mode server --name odoo17 --purge   # removes everything
+./odoo-install.sh --uninstall --mode dev --name odoo17 --base-dir ~/odoo/odoo17
 ```
 
-`--purge` asks you to type the instance name. In dev mode it never drops databases.
+`--purge` asks you to type the instance name. In dev mode it never drops databases or the
+database user. Uninstall never removes PostgreSQL itself. When databases are kept, the summary
+prints the commands to delete them by hand, and to remove that PostgreSQL version if nothing
+else uses it. Dev uninstall finds the virtualenv and config from the instance folder, and
+deletes only a real virtualenv and a config written by the script.
 
 ## Troubleshooting
 
@@ -234,8 +297,9 @@ sudo ./odoo-install.sh --uninstall --mode server --name odoo17 --purge   # remov
 
 Every push runs real installations on GitHub-hosted runners (see the badge above):
 Ubuntu 22.04 with Odoo 13, 15, 16, 17 and Ubuntu 24.04 with Odoo 17, 18, 19, plus a split
-`db` + `app` setup. Ubuntu 20.04 is supported but no longer available on GitHub runners.
-Dev mode and Let's Encrypt are tested by hand.
+`db` + `app` setup, dev mode with custom paths, and Odoo 17 and 13 on one server (each on a
+suitable PostgreSQL). Ubuntu 20.04 is supported but no longer available on GitHub runners.
+Let's Encrypt is tested by hand.
 
 ## Contributing
 
