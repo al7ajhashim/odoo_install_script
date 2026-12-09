@@ -187,7 +187,7 @@ open there.
 --odoo-src PATH          use existing source, no download
 --python X.Y             force a Python version
 --pg-version N           default: see "Python and PostgreSQL per Odoo version"
---pg-existing            use a running PostgreSQL even outside the suitable range
+--pg-existing            use a running PostgreSQL newer than the suitable range
 --db-host HOST           role app
 --db-port PORT           role app, default: 5432
 --db-user USER           default: instance name
@@ -227,8 +227,10 @@ How PostgreSQL is chosen (roles `all` and `db`):
    stopped, installed if it does not exist. A new one gets the first free port (5432, 5433, ...).
 3. Other PostgreSQL versions on the machine are never stopped, started or changed.
 4. `--pg-version N` forces a version (it warns if the version is outside the range).
-5. `--pg-existing` uses a running PostgreSQL even outside the range, with a warning, instead of
-   installing another one. Handy on a development machine.
+5. `--pg-existing` uses a running PostgreSQL **newer** than the range, with a warning, instead of
+   installing another one. Handy on a development machine: older Odoo usually works on a newer
+   PostgreSQL. An **older** PostgreSQL is refused, because Odoo uses SQL it does not have and
+   fails as soon as a database is created.
 6. An installed instance always stays on the PostgreSQL in its config when you run the script
    again.
 
@@ -288,6 +290,16 @@ deletes only a real virtualenv and a config written by the script.
 
 - The script prints the failing step and the install log path. Fix the cause and run the
   **same command** again.
+- **Package installation problems** are explained with ready commands (real file names):
+  a source that was removed or moved, a missing or expired signing key, packages that cannot
+  be verified, no network, another install running (the script first waits up to 5 minutes),
+  an interrupted install, a package not found (missing `universe`). Unknown errors show the
+  last lines of the output.
+- A broken apt source does not stop the install when the needed packages come from other
+  sources; it is named, with the command to disable it. The only source the script changes
+  itself is the official PostgreSQL one, when PostgreSQL has moved your Ubuntu version to
+  `apt-archive.postgresql.org` (shown in the plan, backup kept). Unverified packages are never
+  installed.
 - Odoo does not start: `sudo tail -n 100 /var/log/odoo/<name>.log`
 - nginx: `sudo nginx -t && sudo systemctl status nginx`
 - Let's Encrypt fails: the domain must point to the server and port 80 must be reachable

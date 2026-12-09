@@ -30,7 +30,7 @@ jobs:
           done
           ./odoo-install.sh --version 17 --mode dev --base-dir "$RUNNER_TEMP/b" \
               --venv-dir "$RUNNER_TEMP/venvs/odoo-17" --conf-file "$RUNNER_TEMP/confs/odoo17.conf" --dry-run
-          ./odoo-install.sh --version 20 --mode dev --base-dir "$RUNNER_TEMP/p" --pg-existing --dry-run
+          ./odoo-install.sh --version 13 --mode dev --base-dir "$RUNNER_TEMP/p" --pg-existing --dry-run
           sudo ./odoo-install.sh --version 17 --mode server --dry-run
           sudo ./odoo-install.sh --version 17 --mode server --role db --db-allow 10.0.0.10 --dry-run
 
@@ -175,6 +175,9 @@ jobs:
           echo "VENV=$HOME/venvs/odoo-17" >>"$GITHUB_ENV"
           echo "CONF=$HOME/confs/odoo17.conf" >>"$GITHUB_ENV"
 
+      - name: A broken apt source does not stop the install
+        run: echo 'deb [trusted=yes] http://apt.postgresql.org/pub/repos/apt no-such-release-pgdg main' | sudo tee /etc/apt/sources.list.d/broken.list
+
       - name: Install (as the normal user)
         run: ./odoo-install.sh --version 17 --mode dev --base-dir "$BASE" --venv-dir "$VENV" --conf-file "$CONF" --pg-version 14 --yes
 
@@ -213,7 +216,7 @@ jobs:
         run: |
           OLD=$(awk -F' = ' '$1=="db_port" {print $2}' "$CONF")
           PASS=$(awk -F': ' '/^Database password:/ {print $2}' "$BASE/credentials.txt")
-          PGPASSWORD="$PASS" createdb -h 127.0.0.1 -p "$OLD" -U odoo17 movetest
+          "$BASE/run.sh" -d movetest -i base --stop-after-init --without-demo=all
           ./odoo-install.sh --version 17 --mode dev --base-dir "$BASE" --pg-version 16 --yes | tee /tmp/move.out
           grep -q 'To move the databases' /tmp/move.out
           test "$(awk -F' = ' '$1=="db_port" {print $2}' "$CONF")" = "$OLD"   # Odoo not switched yet

@@ -27,7 +27,7 @@ ODOO_VERSION=""; MODE=""; ROLE="all"; NAME=""
 HTTP_PORT=""; GEVENT_PORT=""
 DOMAIN=""; SSL=0; EMAIL=""
 DB_HOST=""; DB_PORT="5432"; DB_USER=""; DB_ALLOW=""; DB_PASSWORD_FILE=""
-PG_VERSION=""; PY_VERSION=""; PG_PORT=""; PG_EXISTING=0
+PG_VERSION=""; PY_VERSION=""; PG_PORT=""; PG_EXISTING=0; PG_RANGE_WARNED=0
 MOVE_FROM_VERSION=""; MOVE_FROM_PORT=""
 BASE_DIR=""; VENV_DIR=""; CONF_FILE=""; MARKER=""
 DATA_DIR=""; ADDONS=""; ENTERPRISE=""
@@ -103,8 +103,8 @@ Database:
                            Odoo version, otherwise the suitable version is installed next to it).
                            For an installed instance, another version prepares a move: the new
                            version is installed and the steps to copy the databases are printed.
-  --pg-existing            use a running PostgreSQL even if its version is outside the suitable
-                           range (with a warning), instead of installing another one
+  --pg-existing            use a running PostgreSQL newer than the suitable range (with a
+                           warning) instead of installing another one; an older one is refused
   --db-host HOST           PostgreSQL server address (role app)
   --db-port PORT           PostgreSQL port on the remote server (role app, default 5432)
   --db-user USER           PostgreSQL user (default: instance name)
@@ -207,19 +207,169 @@ pg_clusters() {
 }
 
 APT_UPDATED=0
-apt_update() {
-  if [[ $APT_UPDATED -eq 0 ]]; then
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get update -q
-    APT_UPDATED=1
+APT_OPTS=(-q -o DPkg::Lock::Timeout=300)   # wait up to 5 min if another install is running
+BROKEN_SOURCES=()                          # "url" of sources that failed in apt-get update
+
+# apt source files (not .save backups) that mention a repository URL
+apt_source_files() {  # $1 = URL
+  local f
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [[ -f "$f" ]] && grep -qF -- "${1%/}" "$f" && echo "$f"
+  done
+  return 0
+}
+
+# Print how to disable a broken source, with the real file names.
+explain_disable_source() {  # $1 = URL
+  local f files
+  files="$(apt_source_files "$1")"
+  if [[ -z "$files" ]]; then
+    echo "        (no file in /etc/apt found for $1)"
+    return 0
+  fi
+  echo "        If you no longer need it, disable it with:"
+  for f in $files; do echo "          sudo mv $f $f.disabled"; done
+}
+
+# Explain known apt errors found in an apt output file; return 1 if none was recognised.
+apt_explain() {  # $1 = apt output file
+  local out=$1 found=0 url key pkgs
+  echo
+  printf '%s[HELP]%s  What went wrong and how to fix it:\n' "$C_YEL" "$C_RST"
+
+  while read -r url; do
+    [[ -n "$url" ]] || continue
+    found=1
+    echo "  - The source $url is gone or has moved (no Release file)."
+    explain_disable_source "$url"
+  done < <(grep -E "^E: The repository '.*(does not have|no longer has) a Release file" "$out" \
+           | grep -oE "^E: The repository '[^ ']+" | sed -E "s/^E: The repository '//" | sort -u)
+
+  local line
+  while read -r line; do
+    url="$(grep -oE 'https?://[^ ]+' <<<"$line" | head -n1 || true)"
+    key="$(grep -oE '(NO_PUBKEY|EXPKEYSIG|KEYEXPIRED) [0-9A-F]+' <<<"$line" | head -n1 || true)"
+    [[ -n "$url" ]] || continue
+    found=1
+    echo "  - The signing key of $url is missing or expired${key:+ ($key)}."
+    echo "        Get the new key from the provider of this source, or:"
+    explain_disable_source "$url"
+  done < <(grep -E '^(W|E): (GPG error|An error occurred during the signature verification)' "$out" | sort -u)
+
+  if grep -q 'cannot be authenticated' "$out"; then
+    found=1
+    pkgs="$(sed -n '/cannot be authenticated/,/^E:/p' "$out" | grep -E '^  ' | tr -s ' \n' ' ')"
+    echo "  - These packages could not be verified:${pkgs:- (see above)}"
+    echo "        They come from an old copy of a source that is now broken. Nothing unverified is"
+    echo "        ever installed. Fix or disable the broken source, then run: sudo apt-get update"
+    for url in "${BROKEN_SOURCES[@]}"; do echo "        Broken source: $url"; explain_disable_source "$url"; done
+  fi
+
+  if grep -qE 'Temporary failure resolving|Could not resolve|Could not connect|Network is unreachable' "$out"; then
+    found=1
+    echo "  - Some servers could not be reached: check the internet connection and DNS, then run again."
+  fi
+
+  if grep -qE 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock' "$out"; then
+    found=1
+    echo "  - Another program is installing packages (often automatic updates). Wait until it"
+    echo "    finishes (check with: ps aux | grep -E 'apt|dpkg'), then run the same command again."
+  fi
+
+  if grep -q 'dpkg was interrupted' "$out"; then
+    found=1
+    echo "  - An earlier install was interrupted. Finish it with:"
+    echo "        sudo dpkg --configure -a"
+  fi
+
+  pkgs="$(grep -oE 'Unable to locate package [^ ]+|Package [^ ]+ has no installation candidate' "$out" \
+          | grep -oE '(package|Package) [^ ]+' | awk '{print $2}' | sort -u | tr '\n' ' ' || true)"
+  if [[ -n "$pkgs" ]]; then
+    found=1
+    echo "  - Not found in your sources: $pkgs"
+    echo "        Ubuntu's 'universe' section is often missing. Add it, then run again:"
+    echo "          sudo add-apt-repository -y universe && sudo apt-get update"
+  fi
+
+  if [[ $found -eq 0 ]]; then
+    echo "  - Not a known problem. The last lines of the output:"
+    tail -n 15 "$out" | sed 's/^/        /'
+  fi
+  [[ -n "$INSTALL_LOG" ]] && echo "  Full log: $INSTALL_LOG"
+  echo "  When it is fixed, run the same command again."
+  [[ $found -eq 1 ]]
+}
+
+# The official PostgreSQL source for an old Ubuntu moves to the archive: detected before the
+# plan (shown there) and fixed before the first apt-get update. Other sources are never changed.
+PGDG_FIX_FILES=()
+detect_pgdg_moved() {
+  local main="https://apt.postgresql.org/pub/repos/apt" archive="https://apt-archive.postgresql.org/pub/repos/apt"
+  local f
+  for f in $(apt_source_files "apt.postgresql.org/pub/repos/apt"); do
+    grep -qE "${OS_CODENAME}-pgdg" "$f" && PGDG_FIX_FILES+=("$f")
+  done
+  [[ ${#PGDG_FIX_FILES[@]} -gt 0 ]] || return 0
+  if curl -fsI --max-time 15 "$main/dists/${OS_CODENAME}-pgdg/Release" >/dev/null 2>&1 \
+     || ! curl -fsI --max-time 15 "$archive/dists/${OS_CODENAME}-pgdg/Release" >/dev/null 2>&1; then
+    PGDG_FIX_FILES=()   # still on the main server, or not in the archive either: leave it
   fi
 }
+
+fix_pgdg_source() {
+  [[ ${#PGDG_FIX_FILES[@]} -gt 0 ]] || return 0
+  local f
+  for f in "${PGDG_FIX_FILES[@]}"; do
+    as_root cp -p "$f" "$f.bak-$(date +%Y%m%d-%H%M%S)"
+    as_root sed -i -E 's#https?://apt\.postgresql\.org/pub/repos/apt#https://apt-archive.postgresql.org/pub/repos/apt#g' "$f"
+    ok "apt source $f now uses the PostgreSQL archive (Ubuntu $OS_CODENAME moved there; backup kept)"
+  done
+  APT_UPDATED=0
+  PGDG_FIX_FILES=()
+}
+
+apt_update() {
+  [[ $APT_UPDATED -eq 0 ]] || return 0
+  fix_pgdg_source
+  # One broken source (e.g. an old repository that was moved) must not stop the install:
+  # the other sources are still updated, and a missing package fails later with a clear error.
+  local out rc=0 url
+  out="$(mktemp)"
+  { as_root env DEBIAN_FRONTEND=noninteractive apt-get update "${APT_OPTS[@]}" 2>&1 | tee "$out"; } || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    while read -r url; do
+      [[ -n "$url" && " ${BROKEN_SOURCES[*]} " != *" $url "* ]] && BROKEN_SOURCES+=("$url")
+    done < <(grep -oE "^E: The repository '[^ ']+" "$out" | sed -E "s/^E: The repository '//")
+    if [[ ${#BROKEN_SOURCES[@]} -gt 0 ]]; then
+      warn "Broken apt sources skipped: ${BROKEN_SOURCES[*]}. The other sources are used."
+      for url in "${BROKEN_SOURCES[@]}"; do echo "  $url"; explain_disable_source "$url"; done
+    else
+      apt_explain "$out" || true
+      rm -f "$out"
+      die "apt-get update failed."
+    fi
+  fi
+  rm -f "$out"
+  APT_UPDATED=1
+}
+
 apt_install() {
   apt_update
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "$@"
+  local out rc=0
+  out="$(mktemp)"
+  { as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "${APT_OPTS[@]}" --no-install-recommends "$@" 2>&1 \
+      | tee "$out"; } || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    apt_explain "$out" || true
+    rm -f "$out"
+    die "Installing packages failed: $*"
+  fi
+  rm -f "$out"
 }
+
 apt_install_optional() {
   apt_update
-  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends "$@" \
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "${APT_OPTS[@]}" --no-install-recommends "$@" \
     || warn "Optional packages could not be installed: $*"
 }
 
@@ -315,6 +465,7 @@ choose_pg_cluster() {
     target="$PG_VERSION"
     if (( PG_VERSION < PG_MIN || PG_VERSION > PG_REC )); then
       warn "PostgreSQL $PG_VERSION is outside the range used for Odoo $MAJOR ($PG_MIN-$PG_REC)."
+      PG_RANGE_WARNED=1
     fi
   else
     # The newest running cluster that suits this Odoo version
@@ -329,21 +480,25 @@ choose_pg_cluster() {
       PG_NOTE="existing, suits Odoo $MAJOR ($PG_MIN-$PG_REC)"
       return 0
     fi
-    # --pg-existing: any running cluster, the closest to the range, rather than installing one
+    # --pg-existing: a running cluster NEWER than the range (old Odoo usually works on it),
+    # the closest one, rather than installing another. An older one is refused: Odoo uses SQL
+    # that older PostgreSQL does not have, and fails as soon as a database is created.
     if [[ $PG_EXISTING -eq 1 ]]; then
-      local dist bestdist=""
+      local older=""
       while read -r ver name port status; do
         [[ -n "$ver" && "$status" == online* ]] || continue
-        if (( ver < PG_MIN )); then dist=$((PG_MIN - ver)); else dist=$((ver - PG_REC)); fi
-        if [[ -z "$bestdist" ]] || (( dist < bestdist || (dist == bestdist && ver > best) )); then
-          bestdist="$dist"; best="$ver"; PG_CLUSTER="$name"; PG_PORT="$port"
-        fi
+        if (( ver < PG_MIN )); then older="$older $ver"; continue; fi
+        if [[ -z "$best" ]] || (( ver < best )); then best="$ver"; PG_CLUSTER="$name"; PG_PORT="$port"; fi
       done < <(pg_clusters)
       if [[ -n "$best" ]]; then
         PG_VERSION="$best"; PG_ACTION="use"
         PG_NOTE="existing, used because of --pg-existing"
-        warn "PostgreSQL $best is outside the range for Odoo $MAJOR ($PG_MIN-$PG_REC); it is used because of --pg-existing. Some operations may fail."
+        warn "PostgreSQL $best is newer than the range tested for Odoo $MAJOR ($PG_MIN-$PG_REC); it is used because of --pg-existing. It usually works, but some operations may fail."
+        PG_RANGE_WARNED=1
         return 0
+      fi
+      if [[ -n "$older" ]]; then
+        die "--pg-existing: the running PostgreSQL (${older# }) is older than Odoo $MAJOR needs ($PG_MIN or newer); Odoo would fail when creating a database. Leave out --pg-existing to install PostgreSQL $PG_REC next to it."
       fi
       info "--pg-existing: no PostgreSQL is running, so the suitable version is installed."
     fi
@@ -781,6 +936,9 @@ print_plan() {
     printf '  %-22s %s\n' "/xmlrpc" "$([[ $ALLOW_XMLRPC -eq 1 ]] && echo open || echo blocked)"
     printf '  %-22s %s\n' "/jsonrpc" "$([[ $BLOCK_JSONRPC -eq 1 ]] && echo blocked || echo open)"
   fi
+  if [[ ${#PGDG_FIX_FILES[@]} -gt 0 ]]; then
+    printf '  %-22s %s\n' "apt source fix" "${PGDG_FIX_FILES[*]}: PostgreSQL moved Ubuntu $OS_CODENAME to apt-archive.postgresql.org; the address is updated (backup kept)"
+  fi
   if [[ ${#WARNINGS[@]} -gt 0 ]]; then
     printf '\n%sWarnings:%s\n' "$C_YEL" "$C_RST"
     local w; for w in "${WARNINGS[@]}"; do printf '  - %s\n' "$w"; done
@@ -1088,7 +1246,8 @@ get_source() {
   # Odoo 19+ declares its oldest PostgreSQL; compare with the one chosen before download.
   local min_pg
   min_pg="$(grep -oE '^MIN_PG_VERSION *= *[0-9]+' "$SRC/odoo/release.py" 2>/dev/null | grep -oE '[0-9]+$' || true)"
-  if [[ -n "$min_pg" && "$ROLE" == "all" ]] && (( PG_VERSION < min_pg )); then
+  # Skipped when the plan already warned about this PostgreSQL version.
+  if [[ -n "$min_pg" && "$ROLE" == "all" && $PG_RANGE_WARNED -eq 0 ]] && (( PG_VERSION < min_pg )); then
     warn "This Odoo declares PostgreSQL $min_pg or newer, but PostgreSQL $PG_VERSION is used. Some operations may fail."
   fi
 }
@@ -1893,6 +2052,7 @@ main() {
     compute_workers
   fi
   [[ "$ROLE" == "app" ]] || choose_pg_cluster
+  detect_pgdg_moved
   print_plan
 
   if [[ $DRY_RUN -eq 1 ]]; then
