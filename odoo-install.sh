@@ -231,6 +231,17 @@ explain_disable_source() {  # $1 = URL
   for f in $files; do echo "          sudo mv $f $f.disabled"; done
 }
 
+# Sources that are gone or moved, from an apt-get update output file: no Release file, or
+# (for [trusted=yes] sources) a 404 on the package index. Prints each URL once.
+apt_broken_urls() {  # $1 = apt output file
+  {
+    grep -E "^E: The repository '.*(does not have|no longer has) a Release file" "$1" \
+      | grep -oE "^E: The repository '[^ ']+" | sed -E "s/^E: The repository '//"
+    grep -oE '^E: Failed to fetch https?://[^ ]+/dists/' "$1" \
+      | sed -E 's#^E: Failed to fetch ##; s#/dists/$##'
+  } | sort -u || true
+}
+
 # Explain known apt errors found in an apt output file; return 1 if none was recognised.
 apt_explain() {  # $1 = apt output file
   local out=$1 found=0 url key pkgs
@@ -242,8 +253,7 @@ apt_explain() {  # $1 = apt output file
     found=1
     echo "  - The source $url is gone or has moved (no Release file)."
     explain_disable_source "$url"
-  done < <(grep -E "^E: The repository '.*(does not have|no longer has) a Release file" "$out" \
-           | grep -oE "^E: The repository '[^ ']+" | sed -E "s/^E: The repository '//" | sort -u)
+  done < <(apt_broken_urls "$out")
 
   local line
   while read -r line; do
@@ -254,7 +264,7 @@ apt_explain() {  # $1 = apt output file
     echo "  - The signing key of $url is missing or expired${key:+ ($key)}."
     echo "        Get the new key from the provider of this source, or:"
     explain_disable_source "$url"
-  done < <(grep -E '^(W|E): (GPG error|An error occurred during the signature verification)' "$out" | sort -u)
+  done < <(grep -E '^(W|E): (GPG error|An error occurred during the signature verification)' "$out" | sort -u || true)
 
   if grep -q 'cannot be authenticated' "$out"; then
     found=1
@@ -339,7 +349,7 @@ apt_update() {
   if [[ $rc -ne 0 ]]; then
     while read -r url; do
       [[ -n "$url" && " ${BROKEN_SOURCES[*]} " != *" $url "* ]] && BROKEN_SOURCES+=("$url")
-    done < <(grep -oE "^E: The repository '[^ ']+" "$out" | sed -E "s/^E: The repository '//")
+    done < <(apt_broken_urls "$out")
     if [[ ${#BROKEN_SOURCES[@]} -gt 0 ]]; then
       warn "Broken apt sources skipped: ${BROKEN_SOURCES[*]}. The other sources are used."
       for url in "${BROKEN_SOURCES[@]}"; do echo "  $url"; explain_disable_source "$url"; done
